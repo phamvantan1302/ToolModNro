@@ -1544,6 +1544,7 @@ public class Service
             {
                 return;
             }
+            ModFunc.GI().UseSkillAuto(true);
             if (vMob.size() > 0 && vChar.size() > 0)
             {
                 switch (type)

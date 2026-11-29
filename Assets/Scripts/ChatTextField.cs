@@ -315,7 +315,7 @@ public class ChatTextField : IActionListener
                 if (tfChat.getText().Equals(string.Empty))
                 {
                     isShow = false;
-                    if (strChat == "Nhập tốc độ game" || strChat == "Tăng đến mức")
+                    if (strChat == "Nhập tốc độ game" || strChat == "Tăng đến mức" || strChat == "Nhập ID nhân vật/boss cần ghim")
                     {
                         strChat = "Chat";
                         tfChat.name = "chat";

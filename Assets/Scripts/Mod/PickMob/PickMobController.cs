@@ -335,6 +335,11 @@ namespace Mod.XMAP
 
         private static Char GetCharTanSat()
         {
+            Char pinned = ModFunc.GI().GetPinnedCharInZone();
+            if (pinned != null && IsCharTanSat(pinned))
+            {
+                return pinned;
+            }
             Char result = null;
             for (int i = 0; i < GameScr.vCharInMap.size(); i++)
             {

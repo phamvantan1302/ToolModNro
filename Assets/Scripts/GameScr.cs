@@ -6584,6 +6584,14 @@ public class GameScr : mScreen, IChatable
             ChatTextField.gI().tfChat.setIputType(TField.INPUT_TYPE_ANY);
             ChatTextField.gI().isShow = false;
         }
+        else if (ChatTextField.gI().strChat == "Nhập ID nhân vật/boss cần ghim" && text != string.Empty)
+        {
+            ModFunc.GI().SetPinnedCharById(text);
+            ChatTextField.gI().strChat = "Chat";
+            ChatTextField.gI().tfChat.name = "chat";
+            ChatTextField.gI().tfChat.setIputType(TField.INPUT_TYPE_ANY);
+            ChatTextField.gI().isShow = false;
+        }
         else if (!text.Equals(string.Empty))
         {
             Service.gI().chat(text);

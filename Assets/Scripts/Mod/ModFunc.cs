@@ -15,7 +15,7 @@ public class ModFunc : IActionListener
 {
     private static readonly ModFunc Instance = new();
 
-    public static string homeUrl = "Mod Build By EMTI";
+    public static string homeUrl = "Con Cho Huy An Cut";
 
    // public static string ipString = "74-55-43-5C-16-08-0C-08-02-17-04-0B-03-17-04-09-05-17-04-0D-04-03-05-0E-05-0F-0C-09-1A-7B-5A-4C-53-19-04-03-07-0D-18-0B-04-0C-18-0B-06-0A-18-0B-02-0B-0C-0A-01-0A-01-03-06-15-74-55-43-5C-16-0A-0C-08-02-17-04-0B-03-17-04-09-05-17-04-0D-04-03-05-0E-05-01-0C-09-1A-7B-5A-4C-53-19-62-7C-65-6D-0C-08-02-17-04-0B-03-17-04-09-05-17-04-0D-04-03-05-01-03-00-0C-09-1A-09-1A-09";
 
@@ -42,6 +42,12 @@ public class ModFunc : IActionListener
 
     private long lastAutoAttack = 0;
 
+    public bool isAutoSkill = false;
+
+    private bool isUsingAutoSkill = false;
+
+    private long lastAutoSkill = 0;
+
     private readonly List<Skill> listSkillsAuto = new();
 
     public List<ItemAuto> listItemAuto = new();
@@ -53,6 +59,12 @@ public class ModFunc : IActionListener
     private bool focusBoss = false;
 
     private long lastFocusBoss;
+
+    public bool hasPinnedChar = false;
+
+    public int pinnedCharId = 0;
+
+    public string pinnedCharName = string.Empty;
 
     public static MyVector bossNotif = new();
 
@@ -306,8 +318,9 @@ public class ModFunc : IActionListener
         myVector.addElement(new Command("Đệ tử", 16));
         myVector.addElement(new Command("BOSS", 32)); // Xong
         //myVector.addElement(new Command(Mod.doHoa, 15));
-        myVector.addElement(new Command("Up Yardrat", 30));
-        myVector.addElement(new Command(isAutoBoMong ? "Auto Bò Mộng [Bật]" : "Auto Bò Mộng [Tắt]", 31));
+        //myVector.addElement(new Command("Up Yardrat", 30));
+        myVector.addElement(new Command(isAutoSkill ? "Auto skill [Bật]" : "Auto skill", 105));
+        myVector.addElement(new Command(isAutoBoMong ? "Auto Bò Mộng [Bật]" : "Auto Bò Mộng [Tắt]", 31)); // Xong
         myVector.addElement(new Command("Khác", 53));
         GameCanvas.menu.startAt(myVector, 4);
     }
@@ -383,6 +396,9 @@ public class ModFunc : IActionListener
                     Service.gI().giaodich(0, Char.myCharz().charFocus.charID, -1, -1);
                     GameScr.info1.addInfo("Đã gửi lời mời giao dịch đến " + Char.myCharz().charFocus.cName, 0);
                 }
+                break;
+            case 'i':
+                TogglePinChar();
                 break;
             default:
                 return false;
@@ -510,6 +526,168 @@ public class ModFunc : IActionListener
         skill.lastTimeUseThisSkill = mSystem.currentTimeMillis();
     }
 
+    private bool IsSkillAutoSelected(int templateId)
+    {
+        for (int i = 0; i < listSkillsAuto.Count; i++)
+        {
+            if (listSkillsAuto[i] != null && listSkillsAuto[i].template != null && listSkillsAuto[i].template.id == templateId)
+            {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    private Skill GetLiveSkillById(int templateId)
+    {
+        for (int i = 0; i < Char.myCharz().vSkill.size(); i++)
+        {
+            Skill s = (Skill)Char.myCharz().vSkill.elementAt(i);
+            if (s != null && s.template != null && s.template.id == templateId)
+            {
+                return s;
+            }
+        }
+        return null;
+    }
+
+    public void UseSkillAuto(bool forceImmediate = false)
+    {
+        if (isUsingAutoSkill || !isAutoSkill || listSkillsAuto.Count == 0) return;
+
+        Char @char = Char.myCharz();
+        if (Char.isLoadingMap || @char.stone || @char.meDead || @char.statusMe == 14 || @char.statusMe == 5 || @char.isFreez)
+        {
+            return;
+        }
+
+        long now = mSystem.currentTimeMillis();
+        if (!forceImmediate && now - lastAutoSkill < 15L) return;
+        lastAutoSkill = now;
+
+        isUsingAutoSkill = true;
+        try
+        {
+            Skill oldSkill = @char.myskill;
+            bool hasTargetMob = @char.mobFocus != null && GameScr.gI().isMeCanAttackMob(@char.mobFocus);
+            bool hasTargetChar = @char.charFocus != null && @char.isMeCanAttackOtherPlayer(@char.charFocus);
+            int lastSentSkillId = (oldSkill != null && oldSkill.template != null) ? oldSkill.template.id : -1;
+            bool usedAny = false;
+
+            for (int i = 0; i < listSkillsAuto.Count; i++)
+            {
+                Skill saved = listSkillsAuto[i];
+                if (saved == null || saved.template == null) continue;
+
+                Skill liveSkill = GetLiveSkillById(saved.template.id);
+                if (liveSkill == null || liveSkill.template == null) continue;
+
+                if (now - liveSkill.lastTimeUseThisSkill < liveSkill.coolDown || liveSkill.paintCanNotUseSkill)
+                {
+                    continue;
+                }
+
+                long manaNeed = (liveSkill.template.manaUseType == 1)
+                    ? (@char.cMPFull * liveSkill.manaUse / 100)
+                    : liveSkill.manaUse;
+                if (@char.cMP < manaNeed) continue;
+
+                int id = liveSkill.template.id;
+                if (id == 6 || id == 8 || id == 12 || id == 13 || id == 14 || id == 19 || id == 21 || id == 27 || liveSkill.template.type == 3 || liveSkill.template.type == 2)
+                {
+                    if (lastSentSkillId != id)
+                    {
+                        Service.gI().selectSkill(liveSkill.template.id);
+                        lastSentSkillId = id;
+                    }
+                    @char.myskill = liveSkill;
+                    if (id == 6)
+                    {
+                        Service.gI().skill_not_focus(0);
+                    }
+                    else if (id == 8)
+                    {
+                        Service.gI().skill_not_focus(1);
+                    }
+                    else if (id == 12)
+                    {
+                        Service.gI().skill_not_focus(8);
+                    }
+                    else if (id == 13)
+                    {
+                        Service.gI().skill_not_focus(6);
+                    }
+                    else if (id == 14)
+                    {
+                        Service.gI().skill_not_focus(7);
+                    }
+                    else if (id == 19)
+                    {
+                        Service.gI().skill_not_focus(9);
+                    }
+                    else if (id == 21)
+                    {
+                        Service.gI().skill_not_focus(10);
+                    }
+                    else
+                    {
+                        GameScr.gI().doUseSkill(liveSkill, true);
+                    }
+                    SetUsedSkill(liveSkill);
+                    usedAny = true;
+                }
+                else if (hasTargetMob || hasTargetChar)
+                {
+                    if (hasTargetMob && Res.abs(@char.mobFocus.x - @char.cx) <= liveSkill.dx * 2 + 100)
+                    {
+                        if (lastSentSkillId != id)
+                        {
+                            Service.gI().selectSkill(liveSkill.template.id);
+                            lastSentSkillId = id;
+                        }
+                        @char.myskill = liveSkill;
+                        if (id == 10 || id == 11)
+                        {
+                            Service.gI().skill_not_focus(4);
+                        }
+                        AttackMob(@char.mobFocus);
+                        SetUsedSkill(liveSkill);
+                        usedAny = true;
+                    }
+                    else if (hasTargetChar && Res.abs(@char.charFocus.cx - @char.cx) <= liveSkill.dx * 2 + 100)
+                    {
+                        if (lastSentSkillId != id)
+                        {
+                            Service.gI().selectSkill(liveSkill.template.id);
+                            lastSentSkillId = id;
+                        }
+                        @char.myskill = liveSkill;
+                        if (id == 10 || id == 11)
+                        {
+                            Service.gI().skill_not_focus(4);
+                        }
+                        AttackChar();
+                        SetUsedSkill(liveSkill);
+                        usedAny = true;
+                    }
+                }
+            }
+
+            if (usedAny && oldSkill != null && oldSkill.template != null)
+            {
+                if (lastSentSkillId != oldSkill.template.id)
+                {
+                    Service.gI().selectSkill(oldSkill.template.id);
+                }
+                @char.myskill = oldSkill;
+            }
+        }
+        finally
+        {
+            isUsingAutoSkill = false;
+        }
+    }
+
     public void UsePorata()
     {
         int[] ids = new int[] { 454, 921, 2064, 2113, 1324 };
@@ -526,14 +704,113 @@ public class ModFunc : IActionListener
         GameScr.info1.addInfo("Bạn không có bông tai", 0);
     }
 
+    public Char GetPinnedCharInZone()
+    {
+        if (!hasPinnedChar) return null;
+        for (int i = 0; i < GameScr.vCharInMap.size(); i++)
+        {
+            Char @char = (Char)GameScr.vCharInMap.elementAt(i);
+            if (@char != null && @char.charID == pinnedCharId)
+            {
+                return @char;
+            }
+        }
+        return null;
+    }
+
+    public void TogglePinChar()
+    {
+        if (Char.myCharz().charFocus != null)
+        {
+            Char target = Char.myCharz().charFocus;
+            if (hasPinnedChar && pinnedCharId == target.charID)
+            {
+                hasPinnedChar = false;
+                pinnedCharId = 0;
+                pinnedCharName = string.Empty;
+                GameScr.info1.addInfo("Đã bỏ ghim: " + target.cName, 0);
+            }
+            else
+            {
+                hasPinnedChar = true;
+                pinnedCharId = target.charID;
+                pinnedCharName = target.cName;
+                GameScr.info1.addInfo("Đã ghim: " + pinnedCharName + " (ID: " + pinnedCharId + ")", 0);
+            }
+        }
+        else if (hasPinnedChar)
+        {
+            string oldName = string.IsNullOrEmpty(pinnedCharName) ? ("ID " + pinnedCharId) : (pinnedCharName + " (ID: " + pinnedCharId + ")");
+            hasPinnedChar = false;
+            pinnedCharId = 0;
+            pinnedCharName = string.Empty;
+            GameScr.info1.addInfo("Đã bỏ ghim: " + oldName, 0);
+        }
+        else
+        {
+            MyChatTextField(ChatTextField.gI(), "Nhập ID nhân vật/boss cần ghim", "ID");
+            ChatTextField.gI().tfChat.setIputType(TField.INPUT_TYPE_ANY);
+        }
+    }
+
+    public void SetPinnedCharById(string text)
+    {
+        if (int.TryParse(text.Trim(), out int id))
+        {
+            hasPinnedChar = true;
+            pinnedCharId = id;
+            Char found = GetPinnedCharInZone();
+            pinnedCharName = found != null ? found.cName : ("ID " + id);
+            if (found != null)
+            {
+                Char.myCharz().FocusManualTo(found);
+            }
+            GameScr.info1.addInfo("Đã ghim: " + pinnedCharName + " (ID: " + pinnedCharId + ")", 0);
+        }
+        else
+        {
+            GameScr.info1.addInfo("ID không hợp lệ!", 0);
+        }
+    }
+
+    public void UpdatePinnedCharFocus()
+    {
+        if (!hasPinnedChar || Char.isLoadingMap) return;
+        Char pinned = GetPinnedCharInZone();
+        if (pinned != null && pinned.cHP > 0 && pinned.statusMe != 14)
+        {
+            pinnedCharName = pinned.cName;
+            if (Char.myCharz().charFocus != pinned && Char.myCharz().npcFocus == null)
+            {
+                Char.myCharz().FocusManualTo(pinned);
+            }
+        }
+    }
+
     public void AutoFocusBoss()
     {
+        Char pinned = GetPinnedCharInZone();
+        if (pinned != null && pinned.cHP > 0 && pinned.statusMe != 14)
+        {
+            Char.myCharz().FocusManualTo(pinned);
+            if (!Char.isLoadingMap && Char.myCharz().cHP > 0 && Char.myCharz().statusMe != 14 &&
+                (Math.abs(Char.myCharz().cx - pinned.cx) > 20 || Math.abs(Char.myCharz().cy - pinned.cy) > 20))
+            {
+                MoveTo(pinned.cx, pinned.cy);
+            }
+            return;
+        }
         for (int i = 0; i < GameScr.vCharInMap.size(); i++)
         {
             Char @char = (Char)GameScr.vCharInMap.elementAt(i);
             if (@char != null && @char.charID < 0 && @char.cTypePk == 5 && !@char.cName.StartsWith("Đ"))
             {
                 Char.myCharz().FocusManualTo(@char);
+                if (!Char.isLoadingMap && Char.myCharz().cHP > 0 && Char.myCharz().statusMe != 14 &&
+                    (Math.abs(Char.myCharz().cx - @char.cx) > 20 || Math.abs(Char.myCharz().cy - @char.cy) > 20))
+                {
+                    MoveTo(@char.cx, @char.cy);
+                }
                 return;
             }
         }
@@ -806,6 +1083,22 @@ public class ModFunc : IActionListener
 
     public bool Chat(string text)
     {
+        if (text == "ghim")
+        {
+            TogglePinChar();
+            return true;
+        }
+        if (text.StartsWith("ghim "))
+        {
+            SetPinnedCharById(text.Substring(5));
+            return true;
+        }
+        if (text == "ask" || text == "autoskill")
+        {
+            isAutoSkill = !isAutoSkill;
+            GameScr.info1.addInfo("Auto Skill: " + (isAutoSkill ? "Bật" : "Tắt"), 0);
+            return true;
+        }
         if (text == "abm" || text == "bomong")
         {
             ToggleAutoBoMong();
@@ -1432,7 +1725,8 @@ public class ModFunc : IActionListener
 
         //Mod.xd();
         //Mod.cd();
-        //Mod.UseSkillAuto();
+        UseSkillAuto();
+        UpdatePinnedCharFocus();
 
         if (focusBoss && mSystem.currentTimeMillis() - lastFocusBoss >= 500L)
         {
@@ -1824,6 +2118,62 @@ public class ModFunc : IActionListener
                 isPeanPet = !isPeanPet;
                 GameScr.info1.addInfo("Buff đậu cho đệ " + (isPeanPet ? "[Bật]" : "[Tắt]"), 0);
                 break;
+            case 105:
+                {
+                    MyVector menuSkills = new();
+                    for (int i = 0; i < Char.myCharz().vSkill.size(); i++)
+                    {
+                        Skill skill = (Skill)Char.myCharz().vSkill.elementAt(i);
+                        if (skill == null || skill.template == null) continue;
+                        bool selected = IsSkillAutoSelected(skill.template.id);
+                        string caption = skill.template.name + "\n[" + (i + 1) + "]" + (selected ? " [Bật]" : "");
+                        menuSkills.addElement(new Command(caption, 340, skill));
+                    }
+                    menuSkills.addElement(new Command(isAutoSkill ? "Tắt Auto\nSkill" : "Bật Auto\nSkill", 341));
+                    menuSkills.addElement(new Command("Xóa chọn\nTất cả", 342));
+                    GameCanvas.menu.startAt(menuSkills, 4);
+                }
+                break;
+            case 340:
+                if (p is Skill chosenSkill && chosenSkill.template != null)
+                {
+                    int idx = listSkillsAuto.FindIndex(s => s.template != null && s.template.id == chosenSkill.template.id);
+                    if (idx >= 0)
+                    {
+                        listSkillsAuto.RemoveAt(idx);
+                        GameScr.info1.addInfo("Đã bỏ skill: " + chosenSkill.template.name, 0);
+                        if (listSkillsAuto.Count == 0)
+                        {
+                            isAutoSkill = false;
+                        }
+                    }
+                    else
+                    {
+                        listSkillsAuto.Add(chosenSkill);
+                        isAutoSkill = true;
+                        GameScr.info1.addInfo("Đã chọn Auto Skill: " + chosenSkill.template.name, 0);
+                    }
+                    perform(105, null);
+                }
+                break;
+            case 341:
+                if (!isAutoSkill && listSkillsAuto.Count == 0)
+                {
+                    GameScr.info1.addInfo("Vui lòng chọn ít nhất 1 skill!", 0);
+                    perform(105, null);
+                }
+                else
+                {
+                    isAutoSkill = !isAutoSkill;
+                    GameScr.info1.addInfo("Auto Skill: " + (isAutoSkill ? "Bật (" + listSkillsAuto.Count + " skill)" : "Tắt"), 0);
+                }
+                break;
+            case 342:
+                listSkillsAuto.Clear();
+                isAutoSkill = false;
+                GameScr.info1.addInfo("Đã xóa tất cả skill đã chọn!", 0);
+                perform(105, null);
+                break;
             case 31:
                 MyVector menuBoMong = new();
                 menuBoMong.addElement(new Command(isAutoBoMong ? "Auto Bò Mộng [Đang Bật - Bấm để Tắt]" : "Bắt đầu Auto Bò Mộng", 330));
@@ -1958,6 +2308,10 @@ public class ModFunc : IActionListener
                 break;
             case 52:
                 focusBoss = !focusBoss;
+                if (focusBoss)
+                {
+                    AutoFocusBoss();
+                }
                 GameScr.info1.addInfo("Focus BOSS " + (focusBoss ? "[Bật]" : "[Tắt]"), 0);
                 break;
             case 53:

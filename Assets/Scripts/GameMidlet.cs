@@ -14,7 +14,7 @@ public class GameMidlet
 
     public static int LANGUAGE;
 
-    public static string VERSION = "4.8.4";
+    public static string VERSION = "1.3.0.2";
 
     public static GameCanvas gameCanvas;
 
