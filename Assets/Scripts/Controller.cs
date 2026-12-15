@@ -2973,6 +2973,7 @@ public class Controller : IMessageHandler
                                 return;
                             }
                             @char.cHP = msg.readLong();
+                            ModFunc.GI().OnBossHPUpdated(@char);
                             bool flag4 = false;
                             long dameHit1 = msg.readLong();
                             if (dameHit1 != 0)
@@ -3922,6 +3923,14 @@ public class Controller : IMessageHandler
                                 {
                                     @char.doInjure(num7, 0, flag2, isMob: false);
                                 }
+                                if (!@char.isDie)
+                                {
+                                    long predictedHP = (b5 == 0) ? @char.cHP : (@char.cHP - num7);
+                                    if (predictedHP > 0)
+                                    {
+                                        ModFunc.GI().OnBossHPUpdated(@char, predictedHP);
+                                    }
+                                }
                             }
                         }
                         catch (Exception)
@@ -4522,6 +4531,7 @@ public class Controller : IMessageHandler
                                 char12.cy = cy;
                                 char12.cHP = (char12.cHPShow = cHPShow);
                                 char12.lastUpdateTime = mSystem.currentTimeMillis();
+                                ModFunc.GI().OnBossHPUpdated(char12);
                             }
                         }
                         break;
@@ -6047,6 +6057,7 @@ public class Controller : IMessageHandler
                             break;
                         }
                         @char.cHP = msg.readLong();
+                        ModFunc.GI().OnBossHPUpdated(@char);
                         sbyte b4 = msg.reader().readByte();
                         if (b4 == 1)
                         {
@@ -6073,6 +6084,7 @@ public class Controller : IMessageHandler
                         if (@char != null)
                         {
                             @char.cHP = msg.readLong();
+                            ModFunc.GI().OnBossHPUpdated(@char);
                             @char.cHPFull = msg.readLong();
                             @char.cx = msg.reader().readShort();
                             @char.cy = msg.reader().readShort();

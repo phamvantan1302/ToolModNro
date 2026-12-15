@@ -165,7 +165,7 @@ namespace Mod
 			mFont mFont = mFont.tahoma_7_orange;
 			if (isDead)
 			{
-				mFont = mFont.tahoma_7_grey;
+				mFont = mFont.tahoma_7_white;
 			}
 			else if (TileMap.mapName != null && mapName != null && TileMap.mapName.Trim().ToLower() == mapName.Trim().ToLower())
 			{
@@ -189,7 +189,7 @@ namespace Mod
 				(zoneID >= 0 ? " Khu " + zoneID : ""),
 				" - ",
 				timeAppear,
-				" <<"
+				isDead ? " [Đã hạ] <<" : " <<"
 			}), x, y, align, mFont.tahoma_7_grey);
 		}
 

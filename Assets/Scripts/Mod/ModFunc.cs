@@ -66,6 +66,20 @@ public class ModFunc : IActionListener
 
     public string pinnedCharName = string.Empty;
 
+    public bool isKSBoss = false;
+
+    public bool isKSBossBangSkill1 = false;
+
+    public long hpKSBoss = 0;
+
+    public int hpKSBossPercent = 0;
+
+    private long lastKSBoss = 0;
+
+    private long lastRequestBossHP = 0;
+
+    private bool isExecutingKSBoss = false;
+
     public static MyVector bossNotif = new();
 
     public static MyVector bossList = new();
@@ -816,6 +830,330 @@ public class ModFunc : IActionListener
         }
     }
 
+    public string GetKSBossThresholdText()
+    {
+        if (hpKSBoss > 0)
+        {
+            return "HP <= " + NinjaUtil.getMoneys(hpKSBoss);
+        }
+        if (hpKSBossPercent > 0)
+        {
+            return "HP <= " + hpKSBossPercent + "%";
+        }
+        return "Đánh luôn";
+    }
+
+    public void SetHPKSBoss(string text)
+    {
+        if (string.IsNullOrEmpty(text))
+        {
+            GameScr.info1.addInfo("Mức HP KS Boss không hợp lệ!", 0);
+            return;
+        }
+        string raw = text.Trim().ToLower().Replace(".", "").Replace(",", "");
+        if (raw == "0")
+        {
+            hpKSBoss = 0;
+            hpKSBossPercent = 0;
+            GameScr.info1.addInfo("HP KS Boss: Đánh luôn không chờ ngưỡng HP", 0);
+            return;
+        }
+        if (raw.EndsWith("%"))
+        {
+            if (int.TryParse(raw.Substring(0, raw.Length - 1).Trim(), out int pct) && pct > 0 && pct <= 100)
+            {
+                hpKSBoss = 0;
+                hpKSBossPercent = pct;
+                GameScr.info1.addInfo("KS Boss khi HP Boss <= " + hpKSBossPercent + "%", 0);
+                return;
+            }
+        }
+        else
+        {
+            long multiplier = 1;
+            if (raw.EndsWith("k"))
+            {
+                multiplier = 1000L;
+                raw = raw.Substring(0, raw.Length - 1).Trim();
+            }
+            else if (raw.EndsWith("m"))
+            {
+                multiplier = 1000000L;
+                raw = raw.Substring(0, raw.Length - 1).Trim();
+            }
+            else if (raw.EndsWith("b"))
+            {
+                multiplier = 1000000000L;
+                raw = raw.Substring(0, raw.Length - 1).Trim();
+            }
+            if (long.TryParse(raw, out long hpVal) && hpVal >= 0)
+            {
+                hpKSBossPercent = 0;
+                hpKSBoss = hpVal * multiplier;
+                GameScr.info1.addInfo("HP Boss khi đạt <= " + NinjaUtil.getMoneys(hpKSBoss) + " sẽ tự động KS", 0);
+                return;
+            }
+        }
+        GameScr.info1.addInfo("Sai định dạng! VD: hpboss 5000000, hpboss 50m, hpboss 10%, hpboss 0", 0);
+    }
+
+    private Skill GetSkillAtSlot(int slotIndex)
+    {
+        Skill[] slots = (GameCanvas.isTouch && !Main.isPC) ? GameScr.onScreenSkill : GameScr.keySkill;
+        if (slots != null && slotIndex >= 0 && slotIndex < slots.Length && slots[slotIndex] != null)
+        {
+            Skill live = GetLiveSkillById(slots[slotIndex].template.id);
+            if (live != null) return live;
+            return slots[slotIndex];
+        }
+        if (Char.myCharz().vSkill != null && Char.myCharz().vSkill.size() > slotIndex)
+        {
+            return (Skill)Char.myCharz().vSkill.elementAt(slotIndex);
+        }
+        return null;
+    }
+
+    private Skill GetNormalPunchSkill()
+    {
+        if (Char.myCharz().vSkill != null)
+        {
+            for (int i = 0; i < Char.myCharz().vSkill.size(); i++)
+            {
+                Skill s = (Skill)Char.myCharz().vSkill.elementAt(i);
+                if (s != null && s.template != null && (s.template.id == 0 || s.template.id == 2 || s.template.id == 4))
+                {
+                    return s;
+                }
+            }
+        }
+        return GetSkillAtSlot(0);
+    }
+
+    private bool IsValidBossForKS(Char c)
+    {
+        return c != null && c.charID < 0 && c.cTypePk == 5 && !string.IsNullOrEmpty(c.cName) && !c.cName.StartsWith("Đ") && c.cHP > 0 && c.statusMe != 14;
+    }
+
+    private Char FindBossToKS()
+    {
+        Char pinned = GetPinnedCharInZone();
+        if (pinned != null && pinned.cHP > 0 && pinned.statusMe != 14 && (IsValidBossForKS(pinned) || Char.myCharz().isMeCanAttackOtherPlayer(pinned)))
+        {
+            return pinned;
+        }
+
+        if (IsValidBossForKS(Char.myCharz().charFocus))
+        {
+            return Char.myCharz().charFocus;
+        }
+
+        Char bestBoss = null;
+        for (int i = 0; i < GameScr.vCharInMap.size(); i++)
+        {
+            Char c = (Char)GameScr.vCharInMap.elementAt(i);
+            if (IsValidBossForKS(c))
+            {
+                if (bestBoss == null || c.cHP < bestBoss.cHP)
+                {
+                    bestBoss = c;
+                }
+            }
+        }
+        return bestBoss;
+    }
+
+    private bool IsBossHPReadyToKS(Char boss, long overrideHP = -1)
+    {
+        if (boss == null) return false;
+        long checkHP = overrideHP >= 0 ? overrideHP : boss.cHP;
+        if (checkHP <= 0) return false;
+        if (hpKSBoss > 0)
+        {
+            return checkHP <= hpKSBoss;
+        }
+        if (hpKSBossPercent > 0 && boss.cHPFull > 0)
+        {
+            return checkHP <= boss.cHPFull * hpKSBossPercent / 100;
+        }
+        return true;
+    }
+
+    public void UpdateBossHP()
+    {
+        if (!isKSBoss && !isKSBossBangSkill1 && !focusBoss) return;
+        if (Char.isLoadingMap) return;
+
+        long now = mSystem.currentTimeMillis();
+        if (now - lastRequestBossHP < 200L) return;
+        lastRequestBossHP = now;
+
+        MyVector vBoss = new();
+        Char pinned = GetPinnedCharInZone();
+        if (pinned != null && pinned.cHP > 0 && pinned.statusMe != 14)
+        {
+            vBoss.addElement(pinned);
+        }
+        for (int i = 0; i < GameScr.vCharInMap.size(); i++)
+        {
+            Char c = (Char)GameScr.vCharInMap.elementAt(i);
+            if (IsValidBossForKS(c) && (pinned == null || c.charID != pinned.charID))
+            {
+                vBoss.addElement(c);
+            }
+        }
+        if (vBoss.size() > 0)
+        {
+            Service.gI().requestPlayerInfo(vBoss);
+        }
+    }
+
+    public void OnBossHPUpdated(Char updatedChar, long predictedHP = -1)
+    {
+        if ((!isKSBoss && !isKSBossBangSkill1) || updatedChar == null) return;
+        if (!IsValidBossForKS(updatedChar) && (!hasPinnedChar || updatedChar.charID != pinnedCharId)) return;
+
+        long effectiveHP = predictedHP >= 0 ? predictedHP : updatedChar.cHP;
+        if (effectiveHP <= 0) return;
+
+        if (!IsBossHPReadyToKS(updatedChar, effectiveHP)) return;
+
+        if (isKSBoss)
+        {
+            ExecuteKSBoss(true, effectiveHP, GetSkillAtSlot(0), GetSkillAtSlot(1), GetSkillAtSlot(2));
+        }
+        else if (isKSBossBangSkill1)
+        {
+            ExecuteKSBoss(true, effectiveHP, GetSkillAtSlot(0));
+        }
+    }
+
+    private void ExecuteKSBoss(bool forceImmediate, long overrideHP, params Skill[] skills)
+    {
+        if (isExecutingKSBoss || skills == null || skills.Length == 0) return;
+
+        Char @char = Char.myCharz();
+        if (Char.isLoadingMap || @char.stone || @char.meDead || @char.statusMe == 14 || @char.statusMe == 5 || @char.isFreez)
+        {
+            return;
+        }
+
+        Char boss = FindBossToKS();
+        if (boss == null) return;
+
+        if (@char.charFocus != boss)
+        {
+            @char.FocusManualTo(boss);
+        }
+
+        if (!IsBossHPReadyToKS(boss, overrideHP)) return;
+
+        long now = mSystem.currentTimeMillis();
+        if (!forceImmediate && now - lastKSBoss < 15L) return;
+
+        isExecutingKSBoss = true;
+        try
+        {
+            int lastSentSkillId = (@char.myskill != null && @char.myskill.template != null) ? @char.myskill.template.id : -1;
+            bool usedAny = false;
+            for (int i = 0; i < skills.Length; i++)
+            {
+                Skill skill = skills[i];
+                if (skill == null || skill.template == null) continue;
+                if (now - skill.lastTimeUseThisSkill < skill.coolDown || skill.paintCanNotUseSkill) continue;
+
+                long manaNeed = (skill.template.manaUseType == 1)
+                    ? (@char.cMPFull * skill.manaUse / 100)
+                    : skill.manaUse;
+                if (@char.cMP < manaNeed) continue;
+
+                int maxDx = skill.dx > 0 ? skill.dx : 50;
+                int maxDy = skill.dy > 0 ? skill.dy : 50;
+                if (Res.abs(@char.cx - boss.cx) > maxDx || Res.abs(@char.cy - boss.cy) > maxDy)
+                {
+                    MoveTo(boss.cx, boss.cy);
+                }
+
+                int id = skill.template.id;
+                if (lastSentSkillId != id)
+                {
+                    Service.gI().selectSkill(skill.template.id);
+                    lastSentSkillId = id;
+                }
+                @char.myskill = skill;
+
+                if (id == 6)
+                {
+                    Service.gI().skill_not_focus(0);
+                }
+                else if (id == 8)
+                {
+                    Service.gI().skill_not_focus(1);
+                }
+                else if (id == 12)
+                {
+                    Service.gI().skill_not_focus(8);
+                }
+                else if (id == 13)
+                {
+                    Service.gI().skill_not_focus(6);
+                }
+                else if (id == 14)
+                {
+                    Service.gI().skill_not_focus(7);
+                }
+                else if (id == 19)
+                {
+                    Service.gI().skill_not_focus(9);
+                }
+                else if (id == 21)
+                {
+                    Service.gI().skill_not_focus(10);
+                }
+                else if (id == 10 || id == 11)
+                {
+                    Service.gI().skill_not_focus(4);
+                    MyVector vCharCharge = new();
+                    vCharCharge.addElement(boss);
+                    Service.gI().sendPlayerAttack(new MyVector(), vCharCharge, 2);
+                }
+                else if (skill.template.type == 3 || skill.template.type == 2)
+                {
+                    GameScr.gI().doUseSkill(skill, true);
+                }
+                else
+                {
+                    MyVector vChar = new();
+                    vChar.addElement(boss);
+                    Service.gI().sendPlayerAttack(new MyVector(), vChar, 2);
+                }
+
+                SetUsedSkill(skill);
+                usedAny = true;
+            }
+
+            if (usedAny)
+            {
+                lastKSBoss = now;
+            }
+        }
+        finally
+        {
+            isExecutingKSBoss = false;
+        }
+    }
+
+    public void KSBossBangSkill1()
+    {
+        if (!isKSBossBangSkill1) return;
+        ExecuteKSBoss(false, -1, GetSkillAtSlot(0));
+    }
+
+    public void KSBoss()
+    {
+        if (!isKSBoss) return;
+        ExecuteKSBoss(false, -1, GetSkillAtSlot(0), GetSkillAtSlot(1), GetSkillAtSlot(2));
+    }
+
     public int GetMapID(string mapName)
     {
         if (string.IsNullOrEmpty(mapName) || XmapController.mapNames == null)
@@ -1334,26 +1672,25 @@ public class ModFunc : IActionListener
         //    GameScr.info1.addInfo("Dò boss: " + (Mod.doBoss ? "Bật" : "Tắt"), 0);
         //    text = "";
         //}
-        //if (text == "ksbs5")
-        //{
-        //    Mod.isKSBoss = false;
-        //    Mod.isKSBossBangSkill5 = !Mod.isKSBossBangSkill5;
-        //    GameScr.info1.addInfo((Mod.isKSBossBangSkill5 ? "KS Boss Bằng Skill 5: Bật" : "KS Boss Bằng Skill 5: Tắt") ?? "", 0);
-        //    text = "";
-        //}
-        //if (text == "ksb")
-        //{
-        //    Mod.isKSBossBangSkill5 = false;
-        //    Mod.isKSBoss = !Mod.isKSBoss;
-        //    GameScr.info1.addInfo((Mod.isKSBoss ? "KS Boss bằng đấm thường: Bật" : "KS Boss bằng đấm thường: Tắt") ?? "", 0);
-        //    text = "";
-        //}
-        //if (text.StartsWith("hpboss "))
-        //{
-        //    Mod.HPKSBoss = int.Parse(text.Replace("hpboss ", ""));
-        //    GameScr.info1.addInfo("HP Boss khi đạt " + NinjaUtil.getMoneys((long)Mod.HPKSBoss) + " sẽ oánh bỏ con mẹ boss", 0);
-        //    text = "";
-        //}
+        if (text == "ksbs1")
+        {
+            isKSBoss = false;
+            isKSBossBangSkill1 = !isKSBossBangSkill1;
+            GameScr.info1.addInfo("KS Boss Bằng Skill 1: " + (isKSBossBangSkill1 ? "Bật (" + GetKSBossThresholdText() + ")" : "Tắt"), 0);
+            return true;
+        }
+        if (text == "ksb")
+        {
+            isKSBossBangSkill1 = false;
+            isKSBoss = !isKSBoss;
+            GameScr.info1.addInfo("KS Boss bằng 3 chiêu đầu: " + (isKSBoss ? "Bật (" + GetKSBossThresholdText() + ")" : "Tắt"), 0);
+            return true;
+        }
+        if (text.StartsWith("hpboss "))
+        {
+            SetHPKSBoss(text.Substring(7));
+            return true;
+        }
         //if (text == "ttsp")
         //{
         //    Mod.isThongTinSuPhu = !Mod.isThongTinSuPhu;
@@ -1734,8 +2071,9 @@ public class ModFunc : IActionListener
             lastFocusBoss = mSystem.currentTimeMillis();
         }
 
-        //Mod.KSBoss();
-        //Mod.KSBossBangSkill5();
+        UpdateBossHP();
+        KSBoss();
+        KSBossBangSkill1();
         //Mod.khoaViTri();
         //Mod.gmt();
         //Mod.AutoBT();
@@ -1843,6 +2181,9 @@ public class ModFunc : IActionListener
         //mFont.tahoma_7_blue1.drawStringBorder(g, NinjaUtil.NumberTostring(Char.myCharz().cMP.ToString()), 84 + imgMPWidth / 2, 17, mFont.CENTER, mFont.tahoma_7_grey);
         mFont.tahoma_7_red.drawStringBorder(g, NinjaUtil.NumberTostring(Panel.formatLargeNumber(Char.myCharz().cHP)), 84 + imgHPWidth / 2, 4, mFont.CENTER, mFont.tahoma_7_grey);
         mFont.tahoma_7_blue1.drawStringBorder(g, NinjaUtil.NumberTostring(Panel.formatLargeNumber(Char.myCharz().cMP)), 84 + imgMPWidth / 2, 17, mFont.CENTER, mFont.tahoma_7_grey);
+
+        int timeX = GameCanvas.isTouch ? (GameCanvas.w <= 240 ? GameCanvas.w - 39 : GameCanvas.w - 44) : (GameCanvas.w - 4);
+        mFont.tahoma_7_yellow.drawStringBorder(g, DateTime.Now.ToString("dd/MM/yyyy HH:mm:ss"), timeX, 6, mFont.RIGHT, mFont.tahoma_7_grey);
         int xText = 90;
         int yText = GameScr.gI().cmdMenu.y - 20;
 
@@ -2207,7 +2548,24 @@ public class ModFunc : IActionListener
                 myVector1.addElement(new Command("Thông báo BOSS", 46));
                 myVector1.addElement(new Command(lineToBoss ? "Kẻ đường tới BOSS [Bật]" : "Đường kẻ tới BOSS [Tắt]", 47));
                 myVector1.addElement(new Command(focusBoss ? "Focus BOSS [Bật]" : "Focus BOSS [Tắt]", 52));
+                myVector1.addElement(new Command(isKSBossBangSkill1 ? "KS Boss Skill 1 [Bật]" : "KS Boss Skill 1 [Tắt]", 350));
+                myVector1.addElement(new Command(isKSBoss ? "KS Boss 3 chiêu [Bật]" : "KS Boss 3 chiêu [Tắt]", 351));
+                myVector1.addElement(new Command("HP KS Boss\n(" + GetKSBossThresholdText() + ")", 352));
                 GameCanvas.menu.startAt(myVector1, 4);
+                break;
+            case 350:
+                isKSBoss = false;
+                isKSBossBangSkill1 = !isKSBossBangSkill1;
+                GameScr.info1.addInfo("KS Boss Bằng Skill 1: " + (isKSBossBangSkill1 ? "Bật (" + GetKSBossThresholdText() + ")" : "Tắt"), 0);
+                break;
+            case 351:
+                isKSBossBangSkill1 = false;
+                isKSBoss = !isKSBoss;
+                GameScr.info1.addInfo("KS Boss bằng 3 chiêu đầu: " + (isKSBoss ? "Bật (" + GetKSBossThresholdText() + ")" : "Tắt"), 0);
+                break;
+            case 352:
+                MyChatTextField(ChatTextField.gI(), "Nhập HP KS Boss", "VD: 50m, 10%, 0");
+                ChatTextField.gI().tfChat.setIputType(TField.INPUT_TYPE_ANY);
                 break;
             // Goback
             case 38:
