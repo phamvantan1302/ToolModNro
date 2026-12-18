@@ -2230,6 +2230,10 @@ public class Controller : IMessageHandler
                             }
                             @char = ((Char.myCharz().charID != playerId) ? GameScr.findCharInMap(playerId) : Char.myCharz());
                             @char.SetSkillPaint_NEW(skillId, isFly, b50, typePaint, dir, timeGong, typeItem, level);
+                            if (playerId != Char.myCharz().charID)
+                            {
+                                ModFunc.GI().OnRivalBurstSkillDetected(playerId, skillId, timeGong);
+                            }
                         }
                         if (type == 21)
                         {
@@ -2284,6 +2288,10 @@ public class Controller : IMessageHandler
                             {
                             }
                             @char.SetSkillPaint_STT(1, skillId, point, timeDame, rangeDame, typePaint2, targets, typeItem2, level);
+                            if (playerId != Char.myCharz().charID)
+                            {
+                                ModFunc.GI().OnRivalBurstSkillDetected(playerId, skillId, timeDame);
+                            }
                         }
                         if (type == 0)
                         {
@@ -2392,8 +2400,10 @@ public class Controller : IMessageHandler
                                 }
                                 GameScr.findCharInMap(playerId).skillTemplateId = skillId;
                                 GameScr.findCharInMap(playerId).isUseSkillAfterCharge = true;
-                                GameScr.findCharInMap(playerId).seconds = msg.reader().readShort();
+                                short rivalChargeMs = msg.reader().readShort();
+                                GameScr.findCharInMap(playerId).seconds = rivalChargeMs;
                                 GameScr.findCharInMap(playerId).last = mSystem.currentTimeMillis();
+                                ModFunc.GI().OnRivalBurstSkillDetected(playerId, skillId, rivalChargeMs);
                             }
                         }
                         if (type == 5)
@@ -2405,6 +2415,7 @@ public class Controller : IMessageHandler
                             else if (GameScr.findCharInMap(playerId) != null)
                             {
                                 GameScr.findCharInMap(playerId).stopUseChargeSkill();
+                                ModFunc.GI().OnRivalBurstSkillCancelled(playerId);
                             }
                         }
                         if (type == 6)
@@ -2430,9 +2441,11 @@ public class Controller : IMessageHandler
                             else if (GameScr.findCharInMap(playerId) != null)
                             {
                                 GameScr.findCharInMap(playerId).useChargeSkill(isGround: true);
-                                GameScr.findCharInMap(playerId).seconds = msg.reader().readShort();
+                                short rivalBomMs = msg.reader().readShort();
+                                GameScr.findCharInMap(playerId).seconds = rivalBomMs;
                                 GameScr.findCharInMap(playerId).last = mSystem.currentTimeMillis();
                                 SoundMn.gI().gong();
+                                ModFunc.GI().OnRivalBurstSkillDetected(playerId, skillId, rivalBomMs);
                             }
                         }
                         if (type == 8 && playerId != Char.myCharz().charID && GameScr.findCharInMap(playerId) != null)
@@ -2973,7 +2986,6 @@ public class Controller : IMessageHandler
                                 return;
                             }
                             @char.cHP = msg.readLong();
-                            ModFunc.GI().OnBossHPUpdated(@char);
                             bool flag4 = false;
                             long dameHit1 = msg.readLong();
                             if (dameHit1 != 0)
@@ -2994,6 +3006,14 @@ public class Controller : IMessageHandler
                             {
                             }
                             dameHit1 += num32;
+                            if (@char.cHP <= 0)
+                            {
+                                ModFunc.GI().OnBossDied(@char);
+                            }
+                            else
+                            {
+                                ModFunc.GI().OnBossHPUpdated(@char, @char.cHP, dameHit1, -1, flag4, true, false);
+                            }
                             if (@char.cTypePk != 4)
                             {
                                 if (dameHit1 == 0)
@@ -3923,12 +3943,24 @@ public class Controller : IMessageHandler
                                 {
                                     @char.doInjure(num7, 0, flag2, isMob: false);
                                 }
-                                if (!@char.isDie)
+                                if (num2 == Char.myCharz().charID && num7 > 0)
+                                {
+                                    ModFunc.GI().OnMyAttackHitReceived(@char, num7, flag2);
+                                }
+                                if (@char.isDie || @char.cHP <= 0)
+                                {
+                                    ModFunc.GI().OnBossDied(@char);
+                                }
+                                else
                                 {
                                     long predictedHP = (b5 == 0) ? @char.cHP : (@char.cHP - num7);
                                     if (predictedHP > 0)
                                     {
-                                        ModFunc.GI().OnBossHPUpdated(@char, predictedHP);
+                                        ModFunc.GI().OnBossHPUpdated(@char, predictedHP, num7, num2, flag2, b5 == 0, false);
+                                    }
+                                    else
+                                    {
+                                        ModFunc.GI().OnBossDied(@char);
                                     }
                                 }
                             }
@@ -4517,6 +4549,7 @@ public class Controller : IMessageHandler
                     }
                 case 18:
                     {
+                        ModFunc.GI().OnReceivePlayerInfoPing();
                         sbyte b70 = msg.reader().readByte();
                         for (int num173 = 0; num173 < b70; num173++)
                         {
@@ -4531,7 +4564,14 @@ public class Controller : IMessageHandler
                                 char12.cy = cy;
                                 char12.cHP = (char12.cHPShow = cHPShow);
                                 char12.lastUpdateTime = mSystem.currentTimeMillis();
-                                ModFunc.GI().OnBossHPUpdated(char12);
+                                if (cHPShow <= 0)
+                                {
+                                    ModFunc.GI().OnBossDied(char12);
+                                }
+                                else
+                                {
+                                    ModFunc.GI().OnBossHPUpdated(char12, cHPShow, 0, -1, false, false, true);
+                                }
                             }
                         }
                         break;
@@ -6057,7 +6097,14 @@ public class Controller : IMessageHandler
                             break;
                         }
                         @char.cHP = msg.readLong();
-                        ModFunc.GI().OnBossHPUpdated(@char);
+                        if (@char.cHP <= 0)
+                        {
+                            ModFunc.GI().OnBossDied(@char);
+                        }
+                        else
+                        {
+                            ModFunc.GI().OnBossHPUpdated(@char, @char.cHP, 0, -1, false, true, false);
+                        }
                         sbyte b4 = msg.reader().readByte();
                         if (b4 == 1)
                         {
@@ -6084,8 +6131,15 @@ public class Controller : IMessageHandler
                         if (@char != null)
                         {
                             @char.cHP = msg.readLong();
-                            ModFunc.GI().OnBossHPUpdated(@char);
                             @char.cHPFull = msg.readLong();
+                            if (@char.cHP <= 0)
+                            {
+                                ModFunc.GI().OnBossDied(@char);
+                            }
+                            else
+                            {
+                                ModFunc.GI().OnBossHPUpdated(@char, @char.cHP, 0, -1, false, true, false);
+                            }
                             @char.cx = msg.reader().readShort();
                             @char.cy = msg.reader().readShort();
                             @char.statusMe = 1;

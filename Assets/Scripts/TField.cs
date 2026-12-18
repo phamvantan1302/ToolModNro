@@ -298,7 +298,7 @@ public class TField : IActionListener
 	{
 		if (caretPos > 0 && text.Length > 0)
 		{
-			text = text.Substring(0, caretPos - 1);
+			text = text.Substring(0, caretPos - 1) + text.Substring(caretPos);
 			caretPos--;
 			setOffset(0);
 			setPasswordTest();
@@ -306,6 +306,607 @@ public class TField : IActionListener
 			{
 				kb.text = text;
 			}
+		}
+	}
+
+	public void backspaceImmediate()
+	{
+		clear();
+	}
+
+	public void moveCaretLeft()
+	{
+		if (caretPos > 0)
+		{
+			caretPos--;
+			setOffset(0);
+			showCaretCounter = MAX_SHOW_CARET_COUNER;
+		}
+	}
+
+	public void moveCaretRight()
+	{
+		if (caretPos < text.Length)
+		{
+			caretPos++;
+			setOffset(0);
+			showCaretCounter = MAX_SHOW_CARET_COUNER;
+		}
+	}
+
+	public void pasteText(string clip)
+	{
+		if (string.IsNullOrEmpty(clip)) return;
+		string clean = clip.Replace("\r", string.Empty).Replace("\n", " ");
+		for (int i = 0; i < clean.Length; i++)
+		{
+			char ch = clean[i];
+			if (ch >= 32 && ch != 127)
+			{
+				inputUnicodeChar(ch, useTelex: false);
+			}
+		}
+	}
+
+	private static readonly string[] VN_VOWEL_TABLE = new string[12]
+	{
+		"aáàảãạ",
+		"ăắằẳẵặ",
+		"âấầẩẫậ",
+		"eéèẻẽẹ",
+		"êếềểễệ",
+		"iíìỉĩị",
+		"oóòỏõọ",
+		"ôốồổỗộ",
+		"ơớờởỡợ",
+		"uúùủũụ",
+		"ưứừửữự",
+		"yýỳỷỹỵ"
+	};
+
+	private static bool FindVnVowel(char c, out int row, out int tone, out bool isUpper)
+	{
+		isUpper = char.IsUpper(c);
+		char lower = char.ToLower(c);
+		for (int r = 0; r < VN_VOWEL_TABLE.Length; r++)
+		{
+			int idx = VN_VOWEL_TABLE[r].IndexOf(lower);
+			if (idx >= 0)
+			{
+				row = r;
+				tone = idx;
+				return true;
+			}
+		}
+		row = -1;
+		tone = 0;
+		return false;
+	}
+
+	private static char MakeVnVowel(int row, int tone, bool isUpper)
+	{
+		char res = VN_VOWEL_TABLE[row][tone];
+		return isUpper ? char.ToUpper(res) : res;
+	}
+
+	private static bool IsVnVowel(char c)
+	{
+		return FindVnVowel(c, out _, out _, out _);
+	}
+
+	private static bool IsValidVnOnset(string onsetLower)
+	{
+		switch (onsetLower)
+		{
+		case "":
+		case "b":
+		case "c":
+		case "ch":
+		case "d":
+		case "đ":
+		case "g":
+		case "gh":
+		case "gi":
+		case "h":
+		case "k":
+		case "kh":
+		case "l":
+		case "m":
+		case "n":
+		case "ng":
+		case "ngh":
+		case "nh":
+		case "p":
+		case "ph":
+		case "qu":
+		case "r":
+		case "s":
+		case "t":
+		case "th":
+		case "tr":
+		case "v":
+		case "x":
+			return true;
+		default:
+			return false;
+		}
+	}
+
+	private static bool IsValidVnCoda(string codaLower)
+	{
+		switch (codaLower)
+		{
+		case "":
+		case "c":
+		case "ch":
+		case "m":
+		case "n":
+		case "ng":
+		case "nh":
+		case "p":
+		case "t":
+			return true;
+		default:
+			return false;
+		}
+	}
+
+	private static bool ParseVnSyllable(string word, out string onsetLower, out int vStart, out int vEnd, out string codaLower)
+	{
+		onsetLower = string.Empty;
+		vStart = -1;
+		vEnd = -1;
+		codaLower = string.Empty;
+		if (string.IsNullOrEmpty(word)) return false;
+
+		int firstVowel = -1;
+		for (int i = 0; i < word.Length; i++)
+		{
+			if (IsVnVowel(word[i]))
+			{
+				firstVowel = i;
+				break;
+			}
+		}
+		if (firstVowel < 0) return false;
+
+		// Handle "qu" onset when another vowel follows u (e.g., qua, quy, quoc)
+		if (firstVowel == 1 && char.ToLower(word[0]) == 'q' && FindVnVowel(word[1], out int qRow, out _, out _) && (qRow == 9 || qRow == 10))
+		{
+			if (word.Length > 2 && IsVnVowel(word[2]))
+			{
+				firstVowel = 2;
+			}
+		}
+		// Handle "gi" onset when another vowel follows i (e.g., gia, giup, gieng)
+		else if (firstVowel == 1 && char.ToLower(word[0]) == 'g' && FindVnVowel(word[1], out int gRow, out _, out _) && gRow == 5)
+		{
+			if (word.Length > 2 && IsVnVowel(word[2]))
+			{
+				firstVowel = 2;
+			}
+		}
+
+		vStart = firstVowel;
+		int k = vStart;
+		while (k < word.Length && IsVnVowel(word[k]))
+		{
+			k++;
+		}
+		vEnd = k;
+
+		int vLen = vEnd - vStart;
+		if (vLen < 1 || vLen > 3) return false;
+
+		// Reject multi-syllable strings without space (if any vowel appears after coda starts)
+		for (int i = vEnd; i < word.Length; i++)
+		{
+			if (IsVnVowel(word[i])) return false;
+		}
+
+		onsetLower = word.Substring(0, vStart).ToLower();
+		codaLower = word.Substring(vEnd).ToLower();
+		return IsValidVnOnset(onsetLower) && IsValidVnCoda(codaLower);
+	}
+
+	private static int ChooseVnToneIndex(char[] chars, int vStart, int vEnd, bool hasCoda)
+	{
+		int vLen = vEnd - vStart;
+		if (vLen <= 1) return vStart;
+
+		// Check special ươ pair (both have horns -> tone always on ơ)
+		for (int i = vStart; i < vEnd - 1; i++)
+		{
+			if (FindVnVowel(chars[i], out int r1, out _, out _) && FindVnVowel(chars[i + 1], out int r2, out _, out _))
+			{
+				if (r1 == 10 && r2 == 8)
+				{
+					return i + 1;
+				}
+			}
+		}
+
+		// Any vowel with hat/horn (ă, â, ê, ô, ơ, ư) takes the tone
+		for (int i = vStart; i < vEnd; i++)
+		{
+			if (FindVnVowel(chars[i], out int r, out _, out _))
+			{
+				if (r == 1 || r == 2 || r == 4 || r == 7 || r == 8 || r == 10)
+				{
+					return i;
+				}
+			}
+		}
+
+		if (vLen == 3)
+		{
+			return vStart + 1;
+		}
+
+		// vLen == 2 without hat/horn
+		if (hasCoda)
+		{
+			return vStart + 1;
+		}
+
+		FindVnVowel(chars[vStart], out int row0, out _, out _);
+		FindVnVowel(chars[vStart + 1], out int row1, out _, out _);
+		if ((row0 == 6 && row1 == 0) || (row0 == 6 && row1 == 3) || (row0 == 9 && row1 == 11))
+		{
+			// oa, oe, uy -> modern tone placement on 2nd vowel
+			return vStart + 1;
+		}
+		return vStart;
+	}
+
+	private static void ReanchorToneIfPresent(char[] chars, int vStart, int vEnd, bool hasCoda)
+	{
+		int foundTone = 0;
+		int foundIdx = -1;
+		for (int i = vStart; i < vEnd; i++)
+		{
+			if (FindVnVowel(chars[i], out int r, out int t, out bool up) && t != 0)
+			{
+				foundTone = t;
+				foundIdx = i;
+				chars[i] = MakeVnVowel(r, 0, up);
+				break;
+			}
+		}
+		if (foundTone != 0 && foundIdx >= 0)
+		{
+			int targetIdx = ChooseVnToneIndex(chars, vStart, vEnd, hasCoda);
+			if (FindVnVowel(chars[targetIdx], out int tr, out _, out bool tup))
+			{
+				chars[targetIdx] = MakeVnVowel(tr, foundTone, tup);
+			}
+		}
+	}
+
+	private bool TryApplyTelexChar(char ch)
+	{
+		if (caretPos <= 0 || caretPos > text.Length) return false;
+		char lowerCh = char.ToLower(ch);
+		if (lowerCh != 'a' && lowerCh != 'e' && lowerCh != 'o' && lowerCh != 'w' && lowerCh != 'd' &&
+			lowerCh != 's' && lowerCh != 'f' && lowerCh != 'r' && lowerCh != 'x' && lowerCh != 'j' && lowerCh != 'z')
+		{
+			return false;
+		}
+
+		// Find contiguous letter word right before caretPos
+		int wordStart = caretPos;
+		while (wordStart > 0 && char.IsLetter(text[wordStart - 1]))
+		{
+			wordStart--;
+		}
+		int wordLen = caretPos - wordStart;
+		if (wordLen <= 0 || wordLen > 12) return false;
+
+		string word = text.Substring(wordStart, wordLen);
+		char[] chars = word.ToCharArray();
+
+		// 1. Handle 'd' -> 'đ' (and 'đ' + 'd' -> undo 'dd')
+		if (lowerCh == 'd')
+		{
+			char first = chars[0];
+			char firstLower = char.ToLower(first);
+			if (firstLower == 'd' || firstLower == 'đ')
+			{
+				bool canTransformD = (wordLen == 1);
+				if (!canTransformD && ParseVnSyllable(word, out string oL, out _, out _, out _) && (oL == "d" || oL == "đ"))
+				{
+					canTransformD = true;
+				}
+				if (canTransformD)
+				{
+					if (firstLower == 'd')
+					{
+						chars[0] = char.IsUpper(first) ? 'Đ' : 'đ';
+						ReplaceWordBeforeCaret(wordStart, new string(chars));
+						return true;
+					}
+					else
+					{
+						chars[0] = char.IsUpper(first) ? 'D' : 'd';
+						if (text.Length < maxTextLenght)
+						{
+							ReplaceWordBeforeCaret(wordStart, new string(chars) + ch);
+							return true;
+						}
+					}
+				}
+			}
+			return false;
+		}
+
+		if (!ParseVnSyllable(word, out _, out int vStart, out int vEnd, out string codaLower))
+		{
+			return false;
+		}
+		bool hasCoda = codaLower.Length > 0;
+
+		// 2. Vowel hat/horn modifiers: aa->â, ee->ê, oo->ô, w->ă/ơ/ư/ươ
+		if (lowerCh == 'a' || lowerCh == 'e' || lowerCh == 'o')
+		{
+			int baseRow = (lowerCh == 'a') ? 0 : ((lowerCh == 'e') ? 3 : 6);
+			int hatRow = (lowerCh == 'a') ? 2 : ((lowerCh == 'e') ? 4 : 7);
+			int altRow = (lowerCh == 'a') ? 1 : ((lowerCh == 'o') ? 8 : -1);
+
+			for (int i = vEnd - 1; i >= vStart; i--)
+			{
+				if (FindVnVowel(chars[i], out int r, out int t, out bool up))
+				{
+					if (r == baseRow || (altRow >= 0 && r == altRow))
+					{
+						chars[i] = MakeVnVowel(hatRow, t, up);
+						ReanchorToneIfPresent(chars, vStart, vEnd, hasCoda);
+						ReplaceWordBeforeCaret(wordStart, new string(chars));
+						return true;
+					}
+					if (r == hatRow)
+					{
+						// Undo hat and insert literal key
+						chars[i] = MakeVnVowel(baseRow, t, up);
+						ReanchorToneIfPresent(chars, vStart, vEnd, hasCoda);
+						if (text.Length < maxTextLenght)
+						{
+							ReplaceWordBeforeCaret(wordStart, new string(chars) + ch);
+						}
+						else
+						{
+							ReplaceWordBeforeCaret(wordStart, new string(chars));
+						}
+						return true;
+					}
+				}
+			}
+			return false;
+		}
+
+		if (lowerCh == 'w')
+		{
+			// Special pair uo + w -> ươ (and ươ + w -> undo uow)
+			for (int i = vStart; i < vEnd - 1; i++)
+			{
+				if (FindVnVowel(chars[i], out int r1, out int t1, out bool up1) &&
+					FindVnVowel(chars[i + 1], out int r2, out int t2, out bool up2))
+				{
+					bool isU = (r1 == 9 || r1 == 10);
+					bool isO = (r2 == 6 || r2 == 7 || r2 == 8);
+					if (isU && isO)
+					{
+						if (r1 == 10 && r2 == 8)
+						{
+							chars[i] = MakeVnVowel(9, t1, up1);
+							chars[i + 1] = MakeVnVowel(6, t2, up2);
+							ReanchorToneIfPresent(chars, vStart, vEnd, hasCoda);
+							ReplaceWordBeforeCaret(wordStart, (text.Length < maxTextLenght) ? (new string(chars) + ch) : new string(chars));
+							return true;
+						}
+						chars[i] = MakeVnVowel(10, t1, up1);
+						chars[i + 1] = MakeVnVowel(8, t2, up2);
+						ReanchorToneIfPresent(chars, vStart, vEnd, hasCoda);
+						ReplaceWordBeforeCaret(wordStart, new string(chars));
+						return true;
+					}
+				}
+			}
+
+			// Single vowel w: a->ă, o->ơ, u->ư
+			for (int i = vEnd - 1; i >= vStart; i--)
+			{
+				if (FindVnVowel(chars[i], out int r, out int t, out bool up))
+				{
+					if (r == 0 || r == 2)
+					{
+						chars[i] = MakeVnVowel(1, t, up);
+						ReanchorToneIfPresent(chars, vStart, vEnd, hasCoda);
+						ReplaceWordBeforeCaret(wordStart, new string(chars));
+						return true;
+					}
+					if (r == 1)
+					{
+						chars[i] = MakeVnVowel(0, t, up);
+						ReanchorToneIfPresent(chars, vStart, vEnd, hasCoda);
+						ReplaceWordBeforeCaret(wordStart, (text.Length < maxTextLenght) ? (new string(chars) + ch) : new string(chars));
+						return true;
+					}
+					if (r == 6 || r == 7)
+					{
+						chars[i] = MakeVnVowel(8, t, up);
+						ReanchorToneIfPresent(chars, vStart, vEnd, hasCoda);
+						ReplaceWordBeforeCaret(wordStart, new string(chars));
+						return true;
+					}
+					if (r == 8)
+					{
+						chars[i] = MakeVnVowel(6, t, up);
+						ReanchorToneIfPresent(chars, vStart, vEnd, hasCoda);
+						ReplaceWordBeforeCaret(wordStart, (text.Length < maxTextLenght) ? (new string(chars) + ch) : new string(chars));
+						return true;
+					}
+					if (r == 9)
+					{
+						chars[i] = MakeVnVowel(10, t, up);
+						ReanchorToneIfPresent(chars, vStart, vEnd, hasCoda);
+						ReplaceWordBeforeCaret(wordStart, new string(chars));
+						return true;
+					}
+					if (r == 10)
+					{
+						chars[i] = MakeVnVowel(9, t, up);
+						ReanchorToneIfPresent(chars, vStart, vEnd, hasCoda);
+						ReplaceWordBeforeCaret(wordStart, (text.Length < maxTextLenght) ? (new string(chars) + ch) : new string(chars));
+						return true;
+					}
+				}
+			}
+			return false;
+		}
+
+		// 3. Tone marks: s=1, f=2, r=3, x=4, j=5, z=0
+		int targetTone = lowerCh switch
+		{
+			's' => 1,
+			'f' => 2,
+			'r' => 3,
+			'x' => 4,
+			'j' => 5,
+			_ => 0
+		};
+
+		int existingTone = 0;
+		int existingIdx = -1;
+		for (int i = vStart; i < vEnd; i++)
+		{
+			if (FindVnVowel(chars[i], out _, out int t, out _) && t != 0)
+			{
+				existingTone = t;
+				existingIdx = i;
+				break;
+			}
+		}
+
+		if (targetTone == 0)
+		{
+			if (existingTone != 0 && existingIdx >= 0 && FindVnVowel(chars[existingIdx], out int er, out _, out bool eup))
+			{
+				chars[existingIdx] = MakeVnVowel(er, 0, eup);
+				ReplaceWordBeforeCaret(wordStart, new string(chars));
+				return true;
+			}
+			return false;
+		}
+
+		if (existingTone == targetTone && existingIdx >= 0)
+		{
+			// Double-tap tone key -> remove tone and append literal character
+			if (FindVnVowel(chars[existingIdx], out int er, out _, out bool eup))
+			{
+				chars[existingIdx] = MakeVnVowel(er, 0, eup);
+			}
+			ReplaceWordBeforeCaret(wordStart, (text.Length < maxTextLenght) ? (new string(chars) + ch) : new string(chars));
+			return true;
+		}
+
+		if (existingIdx >= 0 && FindVnVowel(chars[existingIdx], out int oldR, out _, out bool oldUp))
+		{
+			chars[existingIdx] = MakeVnVowel(oldR, 0, oldUp);
+		}
+		int toneIdx = ChooseVnToneIndex(chars, vStart, vEnd, hasCoda);
+		if (FindVnVowel(chars[toneIdx], out int newR, out _, out bool newUp))
+		{
+			chars[toneIdx] = MakeVnVowel(newR, targetTone, newUp);
+			ReplaceWordBeforeCaret(wordStart, new string(chars));
+			return true;
+		}
+		return false;
+	}
+
+	private void ReplaceWordBeforeCaret(int wordStart, string replacement)
+	{
+		string before = text.Substring(0, wordStart);
+		string after = (caretPos < text.Length) ? text.Substring(caretPos) : string.Empty;
+		text = before + replacement + after;
+		caretPos = wordStart + replacement.Length;
+		setPasswordTest();
+		setOffset(0);
+		if (kb != null)
+		{
+			kb.text = text;
+		}
+	}
+
+	private void TryReanchorToneAfterAppend()
+	{
+		if (caretPos <= 1 || caretPos > text.Length) return;
+		int wordStart = caretPos;
+		while (wordStart > 0 && char.IsLetter(text[wordStart - 1]))
+		{
+			wordStart--;
+		}
+		int wordLen = caretPos - wordStart;
+		if (wordLen < 3 || wordLen > 12) return;
+
+		string word = text.Substring(wordStart, wordLen);
+		if (!ParseVnSyllable(word, out _, out int vStart, out int vEnd, out string codaLower)) return;
+
+		char[] chars = word.ToCharArray();
+		int existingTone = 0;
+		int existingIdx = -1;
+		for (int i = vStart; i < vEnd; i++)
+		{
+			if (FindVnVowel(chars[i], out _, out int t, out _) && t != 0)
+			{
+				existingTone = t;
+				existingIdx = i;
+				break;
+			}
+		}
+		if (existingTone == 0 || existingIdx < 0) return;
+
+		int idealIdx = ChooseVnToneIndex(chars, vStart, vEnd, codaLower.Length > 0);
+		if (idealIdx != existingIdx)
+		{
+			ReanchorToneIfPresent(chars, vStart, vEnd, codaLower.Length > 0);
+			ReplaceWordBeforeCaret(wordStart, new string(chars));
+		}
+	}
+
+	public void inputUnicodeChar(char ch, bool useTelex)
+	{
+		if (inputType == INPUT_TYPE_NUMERIC && (ch < '0' || ch > '9'))
+		{
+			return;
+		}
+		if ((inputType == INPUT_TYPE_PASSWORD || inputType == INPUT_ALPHA_NUMBER_ONLY) &&
+			(ch < '0' || ch > '9') && (ch < 'A' || ch > 'Z') && (ch < 'a' || ch > 'z'))
+		{
+			return;
+		}
+		if (useTelex && inputType == INPUT_TYPE_ANY && TryApplyTelexChar(ch))
+		{
+			return;
+		}
+		if (text.Length < maxTextLenght)
+		{
+			string newText = text.Substring(0, caretPos) + ch;
+			if (caretPos < text.Length)
+			{
+				newText += text.Substring(caretPos);
+			}
+			text = newText;
+			caretPos++;
+			setPasswordTest();
+			setOffset(0);
+			if (useTelex && inputType == INPUT_TYPE_ANY && char.IsLetter(ch))
+			{
+				TryReanchorToneAfterAppend();
+			}
+		}
+		if (kb != null)
+		{
+			kb.text = text;
 		}
 	}
 
@@ -813,7 +1414,7 @@ public class TField : IActionListener
 		{
 			this.isFocus = true;
             TouchScreenKeyboard.hideInput = !currentTField.showSubTextField;
-			TouchScreenKeyboardType t = TouchScreenKeyboardType.ASCIICapable;
+			TouchScreenKeyboardType t = (inputType == INPUT_TYPE_ANY) ? TouchScreenKeyboardType.Default : TouchScreenKeyboardType.ASCIICapable;
 			if (inputType == INPUT_TYPE_NUMERIC)
 			{
 				t = TouchScreenKeyboardType.NumberPad;

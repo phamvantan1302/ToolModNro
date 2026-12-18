@@ -64,6 +64,12 @@ namespace Mod.XMAP
                         }
                     }
 
+                    // Pause auto-attack (tanSat / tsPlayer) during Smart Last-Hit Pre-cast & Execute to prevent animation/GCD lock
+                    if (ModFunc.GI().IsKSBossHoldingForLastHit())
+                    {
+                        return;
+                    }
+
                     // Tan sat mob
                     bool isTDLT = ItemTime.isExistItem(4387);
                     if (PickMob.tanSat)

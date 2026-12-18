@@ -58,6 +58,8 @@ public class ModFunc : IActionListener
 
     private bool focusBoss = false;
 
+    private bool focusBossReverse = false;
+
     private long lastFocusBoss;
 
     public bool hasPinnedChar = false;
@@ -70,15 +72,123 @@ public class ModFunc : IActionListener
 
     public bool isKSBossBangSkill1 = false;
 
+    public bool isSmartKSBoss = true;
+
+    public bool showKSBossHud = true;
+
     public long hpKSBoss = 0;
 
     public int hpKSBossPercent = 0;
 
+    public int ksBufferOverrideMs = -1; // -1 = Auto dynamic (50ms - 150ms in danger zone)
+
+    public int ksExtraDelayMs = 0;      // Manual calibration offset for server combat tick
+
     private long lastKSBoss = 0;
+
+    private long lastKSBossStagger = 0;
+
+    private long lastKSBossPreCastMove = 0;
 
     private long lastRequestBossHP = 0;
 
     private bool isExecutingKSBoss = false;
+
+    private int lastServerSelectedSkillId = -1;
+
+    private int ksPreSelectedSkillId = -1;
+
+    public enum KSBossPhase
+    {
+        Idle = 0,
+        Tracking = 1,
+        PreCast = 2,
+        Execute = 3
+    }
+
+    private struct BossDamageSample
+    {
+        public long timeMs;
+        public long hpAfter;
+        public long damage;
+        public int attackerId;
+        public bool isCrit;
+    }
+
+    private struct RivalBurstWarning
+    {
+        public int playerId;
+        public short skillId;
+        public long expectedImpactMs;
+    }
+
+    public KSBossPhase ksBossPhase = KSBossPhase.Idle;
+
+    private int trackedBossCharId = 0;
+
+    private long trackedBossLastHp = 0;
+
+    private long trackedBossMaxHp = 0;
+
+    private long trackedBossLastHpTimeMs = 0;
+
+    private long trackedBossLastDropTimeMs = 0;
+
+    private long ksPreCastHoldUntilMs = 0;
+
+    private long maxObservedBossHit = 0;
+
+    private long myMeasuredSkillDamage = 0;
+
+    private readonly List<BossDamageSample> bossDamageSamples = new();
+
+    private readonly List<RivalBurstWarning> rivalBurstWarnings = new();
+
+    private readonly HashSet<int> recentBossAttackers = new();
+
+    // Real-time Ping / Jitter estimator (RFC 6298 SRTT / RTTVAR)
+    private double estimatedPingMs = 60.0;
+
+    private double estimatedPingJitterMs = 15.0;
+
+    private bool hasMeasuredPing = false;
+
+    private long pendingInfoPingSentMs = 0;
+
+    private long pendingAttackPingSentMs = 0;
+
+    // Live telemetry snapshot for HUD & diagnostics
+    private double lastDpsSlow = 0.0;
+
+    private double lastDpsFast = 0.0;
+
+    private double lastDpsEffective = 0.0;
+
+    private double lastDpsAccel = 0.0;
+
+    private double lastBurstRatio = 1.0;
+
+    private double lastSafetyMultiplier = 1.0;
+
+    private double lastTtkZeroMs = double.PositiveInfinity;
+
+    private double lastTtkExecMs = double.PositiveInfinity;
+
+    private double lastTDelaySkillMs = 50.0;
+
+    private double lastTBufferMs = 0.0;
+
+    private double lastTCastRealMs = 80.0;
+
+    private long lastDeadReckonedHp = 0;
+
+    private long lastEstimatedMyDmg = 0;
+
+    private int lastActiveAttackersCount = 0;
+
+    private bool lastHasImminentRivalUlt = false;
+
+    private bool lastInDangerZone = false;
 
     public static MyVector bossNotif = new();
 
@@ -433,6 +543,8 @@ public class ModFunc : IActionListener
         int value = Rms.loadRMSInt("isHighFps");
         isHighFps = value == -1 || value == 1;
         ChangeFPSTarget();
+        int vnVal = Rms.loadRMSInt("isVietnameseTelex");
+        ChatTextField.isVietnameseTelex = vnVal == -1 || vnVal == 1;
     }
 
     public void MoveTo(int x, int y)
@@ -506,6 +618,8 @@ public class ModFunc : IActionListener
 
     public void AutoAttack()
     {
+        if (IsKSBossBlockingAutoSkill()) return;
+
         Char @char = Char.myCharz();
         if (!Char.isLoadingMap
             && !@char.stone
@@ -567,7 +681,7 @@ public class ModFunc : IActionListener
 
     public void UseSkillAuto(bool forceImmediate = false)
     {
-        if (isUsingAutoSkill || !isAutoSkill || listSkillsAuto.Count == 0) return;
+        if (isUsingAutoSkill || !isAutoSkill || listSkillsAuto.Count == 0 || IsKSBossBlockingAutoSkill()) return;
 
         Char @char = Char.myCharz();
         if (Char.isLoadingMap || @char.stone || @char.meDead || @char.statusMe == 14 || @char.statusMe == 5 || @char.isFreez)
@@ -803,24 +917,29 @@ public class ModFunc : IActionListener
 
     public void AutoFocusBoss()
     {
+        bool holdingPosition = IsKSBossHoldingForLastHit();
         Char pinned = GetPinnedCharInZone();
         if (pinned != null && pinned.cHP > 0 && pinned.statusMe != 14)
         {
             Char.myCharz().FocusManualTo(pinned);
-            if (!Char.isLoadingMap && Char.myCharz().cHP > 0 && Char.myCharz().statusMe != 14 &&
+            if (!holdingPosition && !Char.isLoadingMap && Char.myCharz().cHP > 0 && Char.myCharz().statusMe != 14 &&
                 (Math.abs(Char.myCharz().cx - pinned.cx) > 20 || Math.abs(Char.myCharz().cy - pinned.cy) > 20))
             {
                 MoveTo(pinned.cx, pinned.cy);
             }
             return;
         }
-        for (int i = 0; i < GameScr.vCharInMap.size(); i++)
+        int count = GameScr.vCharInMap.size();
+        int start = focusBossReverse ? (count - 1) : 0;
+        int end = focusBossReverse ? -1 : count;
+        int step = focusBossReverse ? -1 : 1;
+        for (int i = start; i != end; i += step)
         {
             Char @char = (Char)GameScr.vCharInMap.elementAt(i);
-            if (@char != null && @char.charID < 0 && @char.cTypePk == 5 && !@char.cName.StartsWith("Đ"))
+            if (@char != null && @char.charID < 0 && @char.cTypePk == 5 && !@char.cName.StartsWith("Đ") && @char.statusMe != 14 && (@char.cHP > 0 || @char.cHPFull == 0))
             {
                 Char.myCharz().FocusManualTo(@char);
-                if (!Char.isLoadingMap && Char.myCharz().cHP > 0 && Char.myCharz().statusMe != 14 &&
+                if (!holdingPosition && !Char.isLoadingMap && Char.myCharz().cHP > 0 && Char.myCharz().statusMe != 14 &&
                     (Math.abs(Char.myCharz().cx - @char.cx) > 20 || Math.abs(Char.myCharz().cy - @char.cy) > 20))
                 {
                     MoveTo(@char.cx, @char.cy);
@@ -929,6 +1048,252 @@ public class ModFunc : IActionListener
         return GetSkillAtSlot(0);
     }
 
+    #region Smart Last-Hit Engine (Anti-Trap A & B + Crowd Prediction)
+
+    public bool IsKSBossHoldingForLastHit()
+    {
+        if ((!isKSBoss && !isKSBossBangSkill1) || !isSmartKSBoss)
+        {
+            return false;
+        }
+        return ksBossPhase == KSBossPhase.PreCast || ksBossPhase == KSBossPhase.Execute;
+    }
+
+    public bool IsKSBossBlockingAutoSkill()
+    {
+        return isExecutingKSBoss || IsKSBossHoldingForLastHit();
+    }
+
+    public void OnServerSkillSelected(int skillTemplateId)
+    {
+        lastServerSelectedSkillId = skillTemplateId;
+    }
+
+    public void OnRequestPlayerInfoSent()
+    {
+        if (pendingInfoPingSentMs == 0)
+        {
+            pendingInfoPingSentMs = mSystem.currentTimeMillis();
+        }
+    }
+
+    public void OnReceivePlayerInfoPing()
+    {
+        if (pendingInfoPingSentMs > 0)
+        {
+            long rtt = mSystem.currentTimeMillis() - pendingInfoPingSentMs;
+            pendingInfoPingSentMs = 0;
+            RecordPingSample(rtt);
+        }
+    }
+
+    public void OnPlayerAttackPacketSent()
+    {
+        pendingAttackPingSentMs = mSystem.currentTimeMillis();
+    }
+
+    public void OnMyAttackHitReceived(Char target, long damage, bool isCrit)
+    {
+        long now = mSystem.currentTimeMillis();
+        if (pendingAttackPingSentMs > 0)
+        {
+            long rtt = now - pendingAttackPingSentMs;
+            pendingAttackPingSentMs = 0;
+            RecordPingSample(rtt);
+        }
+
+        if (target == null || damage <= 0) return;
+        if (trackedBossCharId != 0 && target.charID != trackedBossCharId) return;
+
+        // Learn our real non-crit damage against this specific boss (auto-accounts for armor & boss dmg cap)
+        long normalizedNonCrit = isCrit ? System.Math.Max(1L, damage / 2L) : damage;
+        if (myMeasuredSkillDamage <= 0)
+        {
+            myMeasuredSkillDamage = normalizedNonCrit;
+        }
+        else if (normalizedNonCrit < myMeasuredSkillDamage)
+        {
+            // Conservative bias toward lower bound so we never fire too early on a lucky crit
+            myMeasuredSkillDamage = (long)(myMeasuredSkillDamage * 0.45 + normalizedNonCrit * 0.55);
+        }
+        else
+        {
+            myMeasuredSkillDamage = (long)(myMeasuredSkillDamage * 0.75 + normalizedNonCrit * 0.25);
+        }
+    }
+
+    private void RecordPingSample(long rttMs)
+    {
+        if (rttMs < 5L || rttMs > 1500L) return;
+        double sample = rttMs;
+        if (!hasMeasuredPing)
+        {
+            estimatedPingMs = sample;
+            estimatedPingJitterMs = System.Math.Min(40.0, sample * 0.25);
+            hasMeasuredPing = true;
+        }
+        else
+        {
+            double diff = System.Math.Abs(sample - estimatedPingMs);
+            estimatedPingJitterMs = estimatedPingJitterMs * 0.75 + diff * 0.25;
+            estimatedPingMs = estimatedPingMs * 0.75 + sample * 0.25;
+        }
+    }
+
+    public void OnRivalBurstSkillDetected(int playerId, short skillId, int durationMs)
+    {
+        if ((!isKSBoss && !isKSBossBangSkill1) || !isSmartKSBoss) return;
+        if (playerId == Char.myCharz().charID) return;
+
+        long now = mSystem.currentTimeMillis();
+        int clampedDuration = durationMs;
+        if (clampedDuration < 100) clampedDuration = 100;
+        if (clampedDuration > 10000) clampedDuration = 10000;
+
+        long impactTime = now + clampedDuration;
+        for (int i = 0; i < rivalBurstWarnings.Count; i++)
+        {
+            if (rivalBurstWarnings[i].playerId == playerId)
+            {
+                RivalBurstWarning w = rivalBurstWarnings[i];
+                w.skillId = skillId;
+                w.expectedImpactMs = impactTime;
+                rivalBurstWarnings[i] = w;
+                return;
+            }
+        }
+        rivalBurstWarnings.Add(new RivalBurstWarning
+        {
+            playerId = playerId,
+            skillId = skillId,
+            expectedImpactMs = impactTime
+        });
+    }
+
+    public void OnRivalBurstSkillCancelled(int playerId)
+    {
+        for (int i = rivalBurstWarnings.Count - 1; i >= 0; i--)
+        {
+            if (rivalBurstWarnings[i].playerId == playerId)
+            {
+                rivalBurstWarnings.RemoveAt(i);
+            }
+        }
+    }
+
+    private bool HasImminentRivalBurst(Char boss, long now, long horizonMs)
+    {
+        bool imminent = false;
+        for (int i = rivalBurstWarnings.Count - 1; i >= 0; i--)
+        {
+            RivalBurstWarning w = rivalBurstWarnings[i];
+            if (now > w.expectedImpactMs + 300L)
+            {
+                rivalBurstWarnings.RemoveAt(i);
+                continue;
+            }
+            long remain = w.expectedImpactMs - now;
+            if (remain <= horizonMs && remain >= -200L)
+            {
+                Char rival = GameScr.findCharInMap(w.playerId);
+                if (rival == null || boss == null || Res.distance(rival.cx, rival.cy, boss.cx, boss.cy) <= 500)
+                {
+                    imminent = true;
+                }
+            }
+        }
+        return imminent;
+    }
+
+    public void ResetKSBossTracker()
+    {
+        ksBossPhase = KSBossPhase.Idle;
+        trackedBossCharId = 0;
+        trackedBossLastHp = 0;
+        trackedBossMaxHp = 0;
+        trackedBossLastHpTimeMs = 0;
+        trackedBossLastDropTimeMs = 0;
+        ksPreCastHoldUntilMs = 0;
+        ksPreSelectedSkillId = -1;
+        maxObservedBossHit = 0;
+        myMeasuredSkillDamage = 0;
+        bossDamageSamples.Clear();
+        rivalBurstWarnings.Clear();
+        recentBossAttackers.Clear();
+        lastDpsSlow = 0.0;
+        lastDpsFast = 0.0;
+        lastDpsEffective = 0.0;
+        lastDpsAccel = 0.0;
+        lastBurstRatio = 1.0;
+        lastSafetyMultiplier = 1.0;
+        lastTtkZeroMs = double.PositiveInfinity;
+        lastTtkExecMs = double.PositiveInfinity;
+        lastTBufferMs = 0.0;
+        lastDeadReckonedHp = 0;
+        lastEstimatedMyDmg = 0;
+        lastActiveAttackersCount = 0;
+        lastHasImminentRivalUlt = false;
+        lastInDangerZone = false;
+    }
+
+    public void OnBossDied(Char deadChar)
+    {
+        if (deadChar == null) return;
+        if (trackedBossCharId != 0 && deadChar.charID == trackedBossCharId)
+        {
+            ResetKSBossTracker();
+        }
+    }
+
+    public string GetKSBufferText()
+    {
+        if (ksBufferOverrideMs >= 0)
+        {
+            return ksBufferOverrideMs + "ms";
+        }
+        return "Auto (50-150ms)";
+    }
+
+    public void SetKSBuffer(string text)
+    {
+        if (string.IsNullOrEmpty(text))
+        {
+            GameScr.info1.addInfo("Sai định dạng T_buffer! VD: ksbuf auto hoặc ksbuf 100", 0);
+            return;
+        }
+        string raw = text.Trim().ToLower().Replace("ms", "");
+        if (raw == "auto" || raw == "-1")
+        {
+            ksBufferOverrideMs = -1;
+            GameScr.info1.addInfo("T_buffer KS Boss: Auto động (50-150ms vùng nguy hiểm)", 0);
+            return;
+        }
+        if (int.TryParse(raw, out int val) && val >= 0 && val <= 500)
+        {
+            ksBufferOverrideMs = val;
+            GameScr.info1.addInfo("T_buffer KS Boss cố định: " + ksBufferOverrideMs + "ms", 0);
+            return;
+        }
+        GameScr.info1.addInfo("Nhập từ 0 đến 500 (ms) hoặc 'auto'", 0);
+    }
+
+    public void SetKSExtraDelay(string text)
+    {
+        if (string.IsNullOrEmpty(text))
+        {
+            GameScr.info1.addInfo("Sai định dạng! VD: ksdelay 20 hoặc ksdelay 0", 0);
+            return;
+        }
+        string raw = text.Trim().ToLower().Replace("ms", "");
+        if (int.TryParse(raw, out int val) && val >= -150 && val <= 400)
+        {
+            ksExtraDelayMs = val;
+            GameScr.info1.addInfo("Độ trễ bù skill KS Boss: " + ksExtraDelayMs + "ms", 0);
+            return;
+        }
+        GameScr.info1.addInfo("Nhập từ -150 đến 400 (ms)", 0);
+    }
+
     private bool IsValidBossForKS(Char c)
     {
         return c != null && c.charID < 0 && c.cTypePk == 5 && !string.IsNullOrEmpty(c.cName) && !c.cName.StartsWith("Đ") && c.cHP > 0 && c.statusMe != 14;
@@ -978,14 +1343,579 @@ public class ModFunc : IActionListener
         return true;
     }
 
+    private bool IsSkillCooldownReady(Skill skill, long now)
+    {
+        if (skill == null || skill.template == null) return false;
+        if (now - skill.lastTimeUseThisSkill < skill.coolDown) return false;
+        skill.paintCanNotUseSkill = false;
+        return true;
+    }
+
+    private long GetSkillManaNeed(Char @char, Skill skill)
+    {
+        if (@char == null || skill == null || skill.template == null) return 0;
+        if (skill.template.manaUseType == 1)
+        {
+            return @char.cMPFull * skill.manaUse / 100L;
+        }
+        if (skill.template.manaUseType == 2)
+        {
+            return System.Math.Max(1L, skill.manaUse);
+        }
+        return skill.manaUse;
+    }
+
+    private bool IsPureNonDamageBuffSkill(Skill skill)
+    {
+        if (skill == null || skill.template == null) return true;
+        int id = skill.template.id;
+        // 6: TDHS, 7: Trị thương, 8: TTNL, 12: Đẻ trứng, 13: Biến khỉ, 19: Khiên NL, 21: Huýt sáo, 22: Thôi miên, 23: Trói
+        return id == 6 || id == 7 || id == 8 || id == 12 || id == 13 || id == 19 || id == 21 || id == 22 || id == 23;
+    }
+
+    private double GetSkillCastDelayMs(Skill skill)
+    {
+        double baseDelay = 55.0;
+        if (skill != null && skill.template != null)
+        {
+            int id = skill.template.id;
+            if (id == 0 || id == 2 || id == 4)
+            {
+                baseDelay = 45.0; // Instant melee punch
+            }
+            else if (id == 10 || id == 11)
+            {
+                baseDelay = 110.0; // QCKK / Makankosappo
+            }
+            else if (id == 14)
+            {
+                baseDelay = 120.0; // Tự phát nổ
+            }
+            else if (skill.template.type == 4)
+            {
+                baseDelay = 115.0; // Special skills
+            }
+            else if (skill.template.type == 2 || skill.template.type == 3)
+            {
+                baseDelay = 85.0;
+            }
+            else
+            {
+                baseDelay = 60.0; // Kamejoko, Masenko, Antomic, Liên hoàn...
+            }
+        }
+        double total = baseDelay + ksExtraDelayMs;
+        return total < 10.0 ? 10.0 : total;
+    }
+
+    private double GetSkillDamageFactor(Skill skill)
+    {
+        if (skill == null) return 1.0;
+        if (skill.damage > 0)
+        {
+            // In NRO Skill.damage is typically percentage multiplier (e.g. 100 = 100%, 240 = 240%)
+            double factor = skill.damage / 100.0;
+            if (factor < 0.5) factor = 0.5;
+            if (factor > 6.0) factor = 6.0;
+            return factor;
+        }
+        return 1.0;
+    }
+
+    private long EstimateMyConservativeDamage(Char @char, Char boss, Skill primarySkill)
+    {
+        if (@char == null || boss == null) return 0;
+
+        long est;
+        if (myMeasuredSkillDamage > 0)
+        {
+            // 85% of actual measured non-crit damage on this boss -> high confidence 1-shot guarantee
+            est = (long)(myMeasuredSkillDamage * 0.85);
+        }
+        else
+        {
+            double rawEst = @char.cDamFull * GetSkillDamageFactor(primarySkill) * 0.50;
+            est = (long)rawEst;
+            long maxHpRef = boss.cHPFull > 0 ? boss.cHPFull : trackedBossMaxHp;
+            if (maxHpRef > 0)
+            {
+                long unmeasuredCap = (long)(maxHpRef * 0.06);
+                if (est > unmeasuredCap) est = unmeasuredCap;
+            }
+        }
+
+        // Respect server-side boss damage cap if observed across hits
+        if (maxObservedBossHit > 0 && est > maxObservedBossHit)
+        {
+            est = (long)(maxObservedBossHit * 0.90);
+        }
+
+        return est > 0 ? est : 0;
+    }
+
+    private List<Skill> GetOrderedKSBossSkills(Skill[] rawSkills)
+    {
+        List<Skill> attackSkills = new();
+        List<Skill> fallbackSkills = new();
+        if (rawSkills == null) return attackSkills;
+
+        for (int i = 0; i < rawSkills.Length; i++)
+        {
+            Skill s = rawSkills[i];
+            if (s == null || s.template == null) continue;
+            bool dup = false;
+            for (int j = 0; j < attackSkills.Count; j++)
+            {
+                if (attackSkills[j].template.id == s.template.id) { dup = true; break; }
+            }
+            if (!dup)
+            {
+                for (int j = 0; j < fallbackSkills.Count; j++)
+                {
+                    if (fallbackSkills[j].template.id == s.template.id) { dup = true; break; }
+                }
+            }
+            if (dup) continue;
+
+            if (isSmartKSBoss && rawSkills.Length > 1 && IsPureNonDamageBuffSkill(s))
+            {
+                fallbackSkills.Add(s);
+            }
+            else
+            {
+                attackSkills.Add(s);
+            }
+        }
+
+        if (attackSkills.Count == 0)
+        {
+            return fallbackSkills;
+        }
+
+        // In 3-skill mode, prioritize highest-damage instant finishers first to maximize Kill Window
+        if (attackSkills.Count > 1)
+        {
+            attackSkills.Sort((a, b) =>
+            {
+                int pa = GetSkillBurstPriority(a);
+                int pb = GetSkillBurstPriority(b);
+                if (pa != pb) return pb.CompareTo(pa);
+                return b.damage.CompareTo(a.damage);
+            });
+        }
+        return attackSkills;
+    }
+
+    private int GetSkillBurstPriority(Skill s)
+    {
+        if (s == null || s.template == null) return 0;
+        int id = s.template.id;
+        if (s.template.type == 1 && id != 10 && id != 11) return 3; // Instant direct attack (Kame, Masenko, Antomic, Liên hoàn, Đấm)
+        if (id == 10 || id == 11 || id == 14 || s.template.type == 4) return 2; // High-burst specials
+        return 1;
+    }
+
+    private static double ComputeKinematicTtkMs(double hp, double dps, double accel)
+    {
+        if (hp <= 0.0) return 0.0;
+        if (dps <= 1.0) return double.PositiveInfinity;
+        double sec;
+        if (accel > 1.0)
+        {
+            // Solve hp = dps * t + 0.5 * accel * t^2  =>  t = (-dps + sqrt(dps^2 + 2 * accel * hp)) / accel
+            double disc = dps * dps + 2.0 * accel * hp;
+            sec = (-dps + System.Math.Sqrt(disc)) / accel;
+        }
+        else
+        {
+            sec = hp / dps;
+        }
+        return sec * 1000.0;
+    }
+
+    private void EnsureTrackingBoss(Char boss, long now)
+    {
+        if (boss == null) return;
+        if (trackedBossCharId != boss.charID)
+        {
+            ResetKSBossTracker();
+            trackedBossCharId = boss.charID;
+            trackedBossLastHp = boss.cHP;
+            trackedBossMaxHp = System.Math.Max(boss.cHPFull, boss.cHP);
+            trackedBossLastHpTimeMs = now;
+        }
+        else
+        {
+            if (boss.cHPFull > trackedBossMaxHp)
+            {
+                trackedBossMaxHp = boss.cHPFull;
+            }
+            if (boss.cHP > trackedBossMaxHp)
+            {
+                trackedBossMaxHp = boss.cHP;
+            }
+        }
+    }
+
+    private void RecordBossHpSample(Char boss, long reportedHp, long hitDamage, int attackerId, bool isCrit, bool isAuthoritative, bool isPollSync, long now)
+    {
+        bool isNewBoss = (boss != null && trackedBossCharId != boss.charID);
+        EnsureTrackingBoss(boss, now);
+        if (isNewBoss && hitDamage > 0)
+        {
+            trackedBossLastHp = reportedHp + hitDamage;
+        }
+
+        if (hitDamage > maxObservedBossHit)
+        {
+            maxObservedBossHit = hitDamage;
+        }
+
+        if (trackedBossLastHp <= 0)
+        {
+            trackedBossLastHp = reportedHp;
+            trackedBossLastHpTimeMs = now;
+            return;
+        }
+
+        long delta = trackedBossLastHp - reportedHp;
+        if (delta > 0)
+        {
+            // Monotonic HP decrease: record genuine damage drop without double-counting
+            bossDamageSamples.Add(new BossDamageSample
+            {
+                timeMs = now,
+                hpAfter = reportedHp,
+                damage = delta,
+                attackerId = attackerId,
+                isCrit = isCrit
+            });
+            trackedBossLastHp = reportedHp;
+            trackedBossLastHpTimeMs = now;
+            trackedBossLastDropTimeMs = now;
+        }
+        else if (reportedHp > trackedBossLastHp)
+        {
+            // Ignore stale case-18 poll rollbacks right after recent damage hits
+            bool isStalePollRollback = isPollSync && (now - trackedBossLastDropTimeMs < 600L);
+            if (!isStalePollRollback && (isAuthoritative || (now - trackedBossLastDropTimeMs >= 1200L)))
+            {
+                trackedBossLastHp = reportedHp;
+                trackedBossLastHpTimeMs = now;
+            }
+        }
+        else if (attackerId >= 0 && hitDamage > 0)
+        {
+            // Same watermark HP (already deducted by earlier packet), still track attacker presence for crowd count
+            bossDamageSamples.Add(new BossDamageSample
+            {
+                timeMs = now,
+                hpAfter = trackedBossLastHp,
+                damage = 0,
+                attackerId = attackerId,
+                isCrit = isCrit
+            });
+        }
+
+        // Prune samples older than 4500ms
+        long cutoff = now - 4500L;
+        while (bossDamageSamples.Count > 0 && bossDamageSamples[0].timeMs < cutoff)
+        {
+            bossDamageSamples.RemoveAt(0);
+        }
+        if (bossDamageSamples.Count > 256)
+        {
+            bossDamageSamples.RemoveRange(0, bossDamageSamples.Count - 256);
+        }
+    }
+
+    private void ClearAnimationLockForKS(Char me)
+    {
+        if (me == null) return;
+        GameScr.gI().auto = 0;
+        me.currentMovePoint = null;
+        me.cvx = 0;
+        me.cvy = 0;
+        if (me.isCharge)
+        {
+            Service.gI().skill_not_focus(3);
+            me.isCharge = false;
+        }
+        if (me.isFlyAndCharge || me.isStandAndCharge || me.isUseSkillAfterCharge || me.isCreateDark)
+        {
+            me.stopUseChargeSkill();
+        }
+        if (me.skillPaint != null || me.skillPaintRandomPaint != null || me.arr != null || me.dart != null)
+        {
+            me.skillPaint = null;
+            me.skillPaintRandomPaint = null;
+            me.indexSkill = 0;
+            me.arr = null;
+            me.dart = null;
+        }
+    }
+
+    private void PrepareForPreCast(Char me, Char boss, List<Skill> orderedSkills, long now)
+    {
+        if (me == null || boss == null) return;
+
+        // Stage 1 (Pre-cast): Halt animations, stand still in safe range, ensure KI, pre-select finisher skill
+        ClearAnimationLockForKS(me);
+
+        if (me.charFocus != boss)
+        {
+            me.FocusManualTo(boss);
+        }
+        me.cdir = (me.cx <= boss.cx) ? 1 : -1;
+
+        Skill primarySkill = (orderedSkills != null && orderedSkills.Count > 0) ? orderedSkills[0] : null;
+        if (primarySkill != null && primarySkill.template != null)
+        {
+            // Ensure enough KI (eat pean automatically if MP is below required mana)
+            long totalManaNeed = 0;
+            int checkCount = System.Math.Min(orderedSkills.Count, isKSBoss ? 3 : 1);
+            for (int i = 0; i < checkCount; i++)
+            {
+                totalManaNeed += GetSkillManaNeed(me, orderedSkills[i]);
+            }
+            long safeManaTarget = (long)(totalManaNeed * 1.15);
+            if (safeManaTarget < 1) safeManaTarget = 1;
+            if (me.cMP < safeManaTarget && GameScr.hpPotion >= 1)
+            {
+                GameScr.gI().doUseHP();
+            }
+
+            // Position once inside safe attack range, then stand still so Execute needs zero MoveTo packets
+            int safeDx = primarySkill.dx > 30 ? (primarySkill.dx - 15) : (primarySkill.dx > 0 ? primarySkill.dx : 45);
+            int safeDy = primarySkill.dy > 30 ? (primarySkill.dy - 15) : (primarySkill.dy > 0 ? primarySkill.dy : 45);
+            if (Res.abs(me.cx - boss.cx) > safeDx || Res.abs(me.cy - boss.cy) > safeDy)
+            {
+                if (now - lastKSBossPreCastMove >= 220L)
+                {
+                    int standOffset = System.Math.Min(35, System.Math.Max(15, safeDx / 2));
+                    int targetX = (me.cx <= boss.cx) ? (boss.cx - standOffset) : (boss.cx + standOffset);
+                    MoveTo(targetX, boss.cy);
+                    me.currentMovePoint = null;
+                    me.cvx = 0;
+                    me.cvy = 0;
+                    me.cdir = (me.cx <= boss.cx) ? 1 : -1;
+                    lastKSBossPreCastMove = now;
+                }
+            }
+
+            // Pre-select the primary finisher skill on the server during Pre-cast to save a packet during Execute
+            int primaryId = primarySkill.template.id;
+            if (lastServerSelectedSkillId != primaryId && ksPreSelectedSkillId != primaryId)
+            {
+                Service.gI().selectSkill(primaryId);
+                ksPreSelectedSkillId = primaryId;
+            }
+            me.myskill = primarySkill;
+        }
+    }
+
+    private void ComputeSmartLastHitMetrics(Char me, Char boss, Skill primarySkill, long now)
+    {
+        EnsureTrackingBoss(boss, now);
+
+        // Prune old samples
+        long cutoffSlow = now - 3500L;
+        long cutoffFast = now - 700L;
+        long cutoffUltra = now - 320L;
+        long cutoffAttackers = now - 2200L;
+
+        while (bossDamageSamples.Count > 0 && bossDamageSamples[0].timeMs < now - 4500L)
+        {
+            bossDamageSamples.RemoveAt(0);
+        }
+
+        long dmgSlow = 0;
+        long firstSlowMs = now;
+        long dmgFast = 0;
+        long firstFastMs = now;
+        long dmgUltra = 0;
+        int recentDrops = 0;
+        recentBossAttackers.Clear();
+
+        for (int i = 0; i < bossDamageSamples.Count; i++)
+        {
+            BossDamageSample s = bossDamageSamples[i];
+            if (s.attackerId >= 0 && s.timeMs >= cutoffAttackers)
+            {
+                recentBossAttackers.Add(s.attackerId);
+            }
+            if (s.damage <= 0) continue;
+
+            if (s.timeMs >= cutoffSlow)
+            {
+                dmgSlow += s.damage;
+                if (s.timeMs < firstSlowMs) firstSlowMs = s.timeMs;
+            }
+            if (s.timeMs >= cutoffFast)
+            {
+                dmgFast += s.damage;
+                if (s.timeMs < firstFastMs) firstFastMs = s.timeMs;
+                recentDrops++;
+            }
+            if (s.timeMs >= cutoffUltra)
+            {
+                dmgUltra += s.damage;
+            }
+        }
+
+        double spanSlowSec = System.Math.Max((now - firstSlowMs) / 1000.0, 0.55);
+        double spanFastSec = System.Math.Max((now - firstFastMs) / 1000.0, 0.28);
+
+        double dpsSlow = (dmgSlow > 0) ? (dmgSlow / spanSlowSec) : 0.0;
+        double dpsFast = (dmgFast > 0) ? (dmgFast / spanFastSec) : 0.0;
+        double dpsUltra = (dmgUltra > 0) ? (dmgUltra / 0.32) : 0.0;
+
+        // Decay DPS smoothly if no damage has landed recently
+        long idleSinceDropMs = (trackedBossLastDropTimeMs > 0) ? (now - trackedBossLastDropTimeMs) : 9999L;
+        if (idleSinceDropMs > 1200L)
+        {
+            double decay = System.Math.Max(0.0, 1.0 - (idleSinceDropMs - 1200L) / 1500.0);
+            dpsSlow *= decay;
+            dpsFast *= decay;
+            dpsUltra *= decay;
+        }
+
+        int activeAttackers = recentBossAttackers.Count;
+        if (activeAttackers == 0 && recentDrops > 0)
+        {
+            activeAttackers = 1;
+        }
+
+        double burstRatio = 1.0;
+        if (dpsSlow > 1.0)
+        {
+            burstRatio = System.Math.Max(dpsFast, dpsUltra) / dpsSlow;
+            if (burstRatio < 1.0) burstRatio = 1.0;
+            if (burstRatio > 3.5) burstRatio = 3.5;
+        }
+
+        long maxHpRef = (trackedBossMaxHp > 0) ? trackedBossMaxHp : System.Math.Max(boss.cHPFull, boss.cHP);
+        long baseHp = (trackedBossLastHp > 0) ? trackedBossLastHp : boss.cHP;
+        double hpPct = (maxHpRef > 0) ? (baseHp * 100.0 / maxHpRef) : 100.0;
+
+        // Trap A: Danger Zone (10%-15% HP, or custom hpKSBossPercent if set in [5..30])
+        double dangerZonePct = (hpKSBossPercent >= 5 && hpKSBossPercent <= 30) ? hpKSBossPercent : 15.0;
+        bool inDangerZone = (hpPct <= dangerZonePct);
+        double dangerIntensity = 0.0;
+        if (inDangerZone)
+        {
+            double rampSpan = System.Math.Max(5.0, dangerZonePct - 5.0);
+            dangerIntensity = (dangerZonePct - hpPct) / rampSpan;
+            if (dangerIntensity < 0.0) dangerIntensity = 0.0;
+            if (dangerIntensity > 1.0) dangerIntensity = 1.0;
+        }
+
+        bool imminentUlt = HasImminentRivalBurst(boss, now, 500L);
+
+        // Crowd Overkill & End-of-Fight Burst Spike Safety Multiplier
+        double crowdFactor = System.Math.Min(0.65, System.Math.Max(0.0, (activeAttackers - 1) * 0.08));
+        double dangerFactor = inDangerZone ? (0.15 + dangerIntensity * (0.20 + crowdFactor)) : 0.0;
+        double ultFactor = imminentUlt ? 0.30 : 0.0;
+        double safetyMultiplier = 1.0 + dangerFactor + ultFactor;
+        if (safetyMultiplier > 2.25) safetyMultiplier = 2.25;
+
+        // Blend fast/slow + apply proactive safety multiplier without double-counting an active burst
+        double dpsObserved = System.Math.Max(dpsSlow * 0.35 + dpsFast * 0.65, dpsUltra * 0.85);
+        double dpsEffective = System.Math.Max(dpsObserved, dpsSlow * safetyMultiplier);
+
+        // Positive 2nd-order acceleration when crowd DPS is ramping up
+        double dpsAccel = 0.0;
+        if (dpsFast > dpsSlow && dpsEffective > 1.0)
+        {
+            dpsAccel = (dpsFast - dpsSlow) / 1.2;
+            double maxAccel = dpsEffective * 2.0;
+            if (dpsAccel > maxAccel) dpsAccel = maxAccel;
+        }
+
+        // Trap A Formula: T_cast_thuc = T_delay_skill + Ping / 2 + T_buffer
+        double tDelaySkillMs = GetSkillCastDelayMs(primarySkill);
+        double tBufferMs;
+        if (ksBufferOverrideMs >= 0)
+        {
+            tBufferMs = ksBufferOverrideMs;
+        }
+        else if (inDangerZone)
+        {
+            // Dynamic 50ms - 150ms (+ jitter/ult cushion up to 180ms) in the 10%-15% danger zone
+            double baseDangerBuf = 50.0 + dangerIntensity * 70.0;
+            double crowdBuf = System.Math.Min(25.0, System.Math.Max(0.0, (activeAttackers - 2) * 4.0));
+            double spikeBuf = System.Math.Min(25.0, System.Math.Max(0.0, (burstRatio - 1.2) * 20.0));
+            double jitterBuf = System.Math.Min(25.0, estimatedPingJitterMs * 0.35);
+            double ultBuf = imminentUlt ? 30.0 : 0.0;
+            tBufferMs = baseDangerBuf + crowdBuf + spikeBuf + jitterBuf + ultBuf;
+            if (tBufferMs < 50.0) tBufferMs = 50.0;
+            if (tBufferMs > 180.0) tBufferMs = 180.0;
+        }
+        else
+        {
+            tBufferMs = 15.0 + System.Math.Min(25.0, estimatedPingJitterMs * 0.35) + (imminentUlt ? 45.0 : 0.0);
+        }
+
+        double tCastRealMs = tDelaySkillMs + (estimatedPingMs * 0.5) + tBufferMs;
+
+        // Real-time HP Dead-Reckoning between server packets
+        long deadReckonedHp = baseHp;
+        if (dpsEffective > 1.0 && idleSinceDropMs < 900L && trackedBossLastHpTimeMs > 0)
+        {
+            double elapsedSec = (now - trackedBossLastHpTimeMs) / 1000.0;
+            if (elapsedSec > 0.0)
+            {
+                if (elapsedSec > 0.45) elapsedSec = 0.45;
+                double decayed = dpsEffective * elapsedSec + 0.5 * dpsAccel * elapsedSec * elapsedSec;
+                deadReckonedHp = baseHp - (long)decayed;
+                if (deadReckonedHp < 1L) deadReckonedHp = 1L;
+            }
+        }
+
+        // Optimal Kill-Window targeting: aim for 45% of our guaranteed kill damage so jitter works symmetrically
+        long myConservativeDmg = EstimateMyConservativeDamage(me, boss, primarySkill);
+        long killWindowOffset = (long)(myConservativeDmg * 0.45);
+        long hpToKillCenter = deadReckonedHp - killWindowOffset;
+        if (hpToKillCenter < 0L) hpToKillCenter = 0L;
+
+        double ttkZeroMs = ComputeKinematicTtkMs(deadReckonedHp, dpsEffective, dpsAccel);
+        double ttkExecMs = ComputeKinematicTtkMs(hpToKillCenter, dpsEffective, dpsAccel);
+
+        // Save snapshot for state transitions & HUD
+        lastDpsSlow = dpsSlow;
+        lastDpsFast = dpsFast;
+        lastDpsEffective = dpsEffective;
+        lastDpsAccel = dpsAccel;
+        lastBurstRatio = burstRatio;
+        lastSafetyMultiplier = safetyMultiplier;
+        lastTtkZeroMs = ttkZeroMs;
+        lastTtkExecMs = ttkExecMs;
+        lastTDelaySkillMs = tDelaySkillMs;
+        lastTBufferMs = tBufferMs;
+        lastTCastRealMs = tCastRealMs;
+        lastDeadReckonedHp = deadReckonedHp;
+        lastEstimatedMyDmg = myConservativeDmg;
+        lastActiveAttackersCount = activeAttackers;
+        lastHasImminentRivalUlt = imminentUlt;
+        lastInDangerZone = inDangerZone;
+    }
+
     public void UpdateBossHP()
     {
-        if (!isKSBoss && !isKSBossBangSkill1 && !focusBoss) return;
+        if (!isKSBoss && !isKSBossBangSkill1 && !focusBoss && !focusBossReverse) return;
         if (Char.isLoadingMap) return;
 
         long now = mSystem.currentTimeMillis();
-        if (now - lastRequestBossHP < 200L) return;
+        // Tighten HP/Ping polling to 100ms when approaching kill window or in danger zone
+        long pollInterval = (ksBossPhase == KSBossPhase.PreCast || ksBossPhase == KSBossPhase.Execute || lastInDangerZone) ? 100L : 220L;
+        if (now - lastRequestBossHP < pollInterval) return;
         lastRequestBossHP = now;
+
+        // Clear stale unanswered ping request after 1500ms so measurement never stalls
+        if (pendingInfoPingSentMs > 0 && now - pendingInfoPingSentMs > 1500L)
+        {
+            pendingInfoPingSentMs = 0;
+        }
 
         MyVector vBoss = new();
         Char pinned = GetPinnedCharInZone();
@@ -1007,13 +1937,38 @@ public class ModFunc : IActionListener
         }
     }
 
-    public void OnBossHPUpdated(Char updatedChar, long predictedHP = -1)
+    public void OnBossHPUpdated(Char updatedChar, long predictedHP = -1, long hitDamage = 0, int attackerId = -1, bool isCrit = false, bool isAuthoritative = true, bool isPollSync = false)
     {
         if ((!isKSBoss && !isKSBossBangSkill1) || updatedChar == null) return;
         if (!IsValidBossForKS(updatedChar) && (!hasPinnedChar || updatedChar.charID != pinnedCharId)) return;
 
         long effectiveHP = predictedHP >= 0 ? predictedHP : updatedChar.cHP;
-        if (effectiveHP <= 0) return;
+        if (effectiveHP <= 0)
+        {
+            OnBossDied(updatedChar);
+            return;
+        }
+
+        Char targetBoss = FindBossToKS();
+        if (targetBoss == null || targetBoss.charID != updatedChar.charID)
+        {
+            return;
+        }
+
+        long now = mSystem.currentTimeMillis();
+        if (isSmartKSBoss)
+        {
+            RecordBossHpSample(updatedChar, effectiveHP, hitDamage, attackerId, isCrit, isAuthoritative, isPollSync, now);
+            if (isKSBoss)
+            {
+                EvaluateAndRunSmartKSBoss(true, GetSkillAtSlot(0), GetSkillAtSlot(1), GetSkillAtSlot(2));
+            }
+            else if (isKSBossBangSkill1)
+            {
+                EvaluateAndRunSmartKSBoss(true, GetSkillAtSlot(0));
+            }
+            return;
+        }
 
         if (!IsBossHPReadyToKS(updatedChar, effectiveHP)) return;
 
@@ -1025,6 +1980,246 @@ public class ModFunc : IActionListener
         {
             ExecuteKSBoss(true, effectiveHP, GetSkillAtSlot(0));
         }
+    }
+
+    private void EvaluateAndRunSmartKSBoss(bool forceImmediate, params Skill[] rawSkills)
+    {
+        if (isExecutingKSBoss || rawSkills == null || rawSkills.Length == 0) return;
+
+        Char me = Char.myCharz();
+        if (Char.isLoadingMap || me.stone || me.meDead || me.statusMe == 14 || me.statusMe == 5 || me.isFreez)
+        {
+            ksBossPhase = KSBossPhase.Idle;
+            return;
+        }
+
+        Char boss = FindBossToKS();
+        if (boss == null || boss.cHP <= 0 || boss.statusMe == 14)
+        {
+            if (trackedBossCharId != 0)
+            {
+                ResetKSBossTracker();
+            }
+            else
+            {
+                ksBossPhase = KSBossPhase.Idle;
+            }
+            return;
+        }
+
+        long now = mSystem.currentTimeMillis();
+        List<Skill> orderedSkills = GetOrderedKSBossSkills(rawSkills);
+        if (orderedSkills.Count == 0)
+        {
+            ksBossPhase = KSBossPhase.Idle;
+            return;
+        }
+
+        // Pick first ready skill as timing reference (or primary finisher if all on cooldown)
+        Skill refSkill = orderedSkills[0];
+        for (int i = 0; i < orderedSkills.Count; i++)
+        {
+            if (IsSkillCooldownReady(orderedSkills[i], now))
+            {
+                refSkill = orderedSkills[i];
+                break;
+            }
+        }
+
+        ComputeSmartLastHitMetrics(me, boss, refSkill, now);
+
+        // Trap B Stage 1 (Pre-cast) window: TTK <= T_cast * 2.5 (or 0.75s - 1.0s before fire)
+        double tPreCastWindowMs = System.Math.Max(lastTCastRealMs * 2.5, 750.0);
+        if (tPreCastWindowMs > 2200.0) tPreCastWindowMs = 2200.0;
+
+        bool hasActiveDps = (lastDpsEffective > 1.0 && trackedBossLastDropTimeMs > 0 && (now - trackedBossLastDropTimeMs) <= 1500L);
+        bool manualFloorHit = (hpKSBoss > 0 && lastDeadReckonedHp <= hpKSBoss);
+        bool manualFloorPreCast = (hpKSBoss > 0 && lastDeadReckonedHp <= (long)(hpKSBoss * 2.5));
+        bool guaranteedOneShot = (lastEstimatedMyDmg > 0 && lastDeadReckonedHp <= lastEstimatedMyDmg);
+        bool nearOneShotPreCast = (lastEstimatedMyDmg > 0 && lastDeadReckonedHp <= lastEstimatedMyDmg * 3L);
+
+        // Stage 2 (Execute): TTK <= T_cast_thuc (or Kill-Window / 1-shot / manual floor reached)
+        bool shouldExecute =
+            manualFloorHit ||
+            guaranteedOneShot ||
+            (hasActiveDps && (lastTtkExecMs <= lastTCastRealMs || lastTtkZeroMs <= lastTCastRealMs));
+
+        if (shouldExecute)
+        {
+            ksBossPhase = KSBossPhase.Execute;
+            ksPreCastHoldUntilMs = now + 600L;
+            ExecuteSmartFinisher(me, boss, orderedSkills, forceImmediate, now);
+            return;
+        }
+
+        // Stage 1 (Pre-cast): Halt auto-attack, clear animation lock, ensure KI, stand still & pre-select skill
+        bool shouldPreCast =
+            manualFloorPreCast ||
+            nearOneShotPreCast ||
+            (hasActiveDps && (lastTtkZeroMs <= tPreCastWindowMs || lastTtkExecMs <= tPreCastWindowMs)) ||
+            (lastHasImminentRivalUlt && lastInDangerZone && hasActiveDps && lastTtkZeroMs <= tPreCastWindowMs * 1.6) ||
+            (now < ksPreCastHoldUntilMs);
+
+        if (shouldPreCast)
+        {
+            if (ksBossPhase != KSBossPhase.PreCast)
+            {
+                ksPreSelectedSkillId = -1;
+            }
+            ksBossPhase = KSBossPhase.PreCast;
+            if (hasActiveDps && (lastTtkZeroMs <= tPreCastWindowMs || lastTtkExecMs <= tPreCastWindowMs))
+            {
+                ksPreCastHoldUntilMs = now + 600L; // Anti-flicker hysteresis
+            }
+            PrepareForPreCast(me, boss, orderedSkills, now);
+            return;
+        }
+
+        ksBossPhase = KSBossPhase.Tracking;
+        ksPreSelectedSkillId = -1;
+    }
+
+    private void ExecuteSmartFinisher(Char me, Char boss, List<Skill> orderedSkills, bool forceImmediate, long now)
+    {
+        if (isExecutingKSBoss || orderedSkills == null || orderedSkills.Count == 0) return;
+        if (!forceImmediate && now - lastKSBoss < 12L) return;
+
+        // Crowd Anti-Miss Volley logic in 3-skill mode:
+        // - If 1 hit can kill AND crowd >= 3 AND boss still has >35ms left -> micro-stagger 1 skill per ~45ms to cover timing jitter!
+        // - Otherwise -> fire all ready attack skills together to maximize combined burst Kill Window!
+        bool useMicroStagger =
+            isKSBoss &&
+            orderedSkills.Count > 1 &&
+            lastActiveAttackersCount >= 3 &&
+            lastEstimatedMyDmg > 0 &&
+            lastDeadReckonedHp <= (long)(lastEstimatedMyDmg * 1.15) &&
+            lastTtkZeroMs > 35.0;
+
+        if (useMicroStagger)
+        {
+            long staggerMs = (long)System.Math.Min(65.0, System.Math.Max(35.0, estimatedPingJitterMs + 25.0));
+            if (lastKSBossStagger > 0 && (now - lastKSBossStagger) < staggerMs)
+            {
+                return;
+            }
+        }
+
+        isExecutingKSBoss = true;
+        try
+        {
+            ClearAnimationLockForKS(me);
+            if (me.charFocus != boss)
+            {
+                me.FocusManualTo(boss);
+            }
+            me.cdir = (me.cx <= boss.cx) ? 1 : -1;
+
+            bool usedAny = false;
+            int maxDispatch = useMicroStagger ? 1 : orderedSkills.Count;
+            int dispatched = 0;
+
+            for (int i = 0; i < orderedSkills.Count && dispatched < maxDispatch; i++)
+            {
+                Skill skill = orderedSkills[i];
+                if (!IsSkillCooldownReady(skill, now)) continue;
+
+                long manaNeed = GetSkillManaNeed(me, skill);
+                if (me.cMP < manaNeed)
+                {
+                    if (GameScr.hpPotion >= 1)
+                    {
+                        GameScr.gI().doUseHP();
+                    }
+                    if (me.cMP < manaNeed) continue;
+                }
+
+                if (DispatchSingleKSSkill(me, boss, skill))
+                {
+                    SetUsedSkill(skill);
+                    usedAny = true;
+                    dispatched++;
+                }
+            }
+
+            if (usedAny)
+            {
+                lastKSBoss = now;
+                lastKSBossStagger = now;
+            }
+        }
+        finally
+        {
+            isExecutingKSBoss = false;
+        }
+    }
+
+    private bool DispatchSingleKSSkill(Char @char, Char boss, Skill skill)
+    {
+        if (@char == null || boss == null || skill == null || skill.template == null) return false;
+
+        int maxDx = skill.dx > 0 ? skill.dx : 50;
+        int maxDy = skill.dy > 0 ? skill.dy : 50;
+        if (Res.abs(@char.cx - boss.cx) > maxDx || Res.abs(@char.cy - boss.cy) > maxDy)
+        {
+            MoveTo(boss.cx, boss.cy);
+        }
+
+        @char.cdir = (@char.cx <= boss.cx) ? 1 : -1;
+
+        int id = skill.template.id;
+        if (lastServerSelectedSkillId != id)
+        {
+            Service.gI().selectSkill(id);
+        }
+        @char.myskill = skill;
+
+        if (id == 6)
+        {
+            Service.gI().skill_not_focus(0);
+        }
+        else if (id == 8)
+        {
+            Service.gI().skill_not_focus(1);
+        }
+        else if (id == 12)
+        {
+            Service.gI().skill_not_focus(8);
+        }
+        else if (id == 13)
+        {
+            Service.gI().skill_not_focus(6);
+        }
+        else if (id == 14)
+        {
+            Service.gI().skill_not_focus(7);
+        }
+        else if (id == 19)
+        {
+            Service.gI().skill_not_focus(9);
+        }
+        else if (id == 21)
+        {
+            Service.gI().skill_not_focus(10);
+        }
+        else if (id == 10 || id == 11)
+        {
+            Service.gI().skill_not_focus(4);
+            MyVector vCharCharge = new();
+            vCharCharge.addElement(boss);
+            Service.gI().sendPlayerAttack(new MyVector(), vCharCharge, 2);
+        }
+        else if (skill.template.type == 3 || skill.template.type == 2)
+        {
+            GameScr.gI().doUseSkill(skill, true);
+        }
+        else
+        {
+            MyVector vChar = new();
+            vChar.addElement(boss);
+            Service.gI().sendPlayerAttack(new MyVector(), vChar, 2);
+        }
+
+        return true;
     }
 
     private void ExecuteKSBoss(bool forceImmediate, long overrideHP, params Skill[] skills)
@@ -1053,82 +2248,20 @@ public class ModFunc : IActionListener
         isExecutingKSBoss = true;
         try
         {
-            int lastSentSkillId = (@char.myskill != null && @char.myskill.template != null) ? @char.myskill.template.id : -1;
             bool usedAny = false;
             for (int i = 0; i < skills.Length; i++)
             {
                 Skill skill = skills[i];
-                if (skill == null || skill.template == null) continue;
-                if (now - skill.lastTimeUseThisSkill < skill.coolDown || skill.paintCanNotUseSkill) continue;
+                if (!IsSkillCooldownReady(skill, now)) continue;
 
-                long manaNeed = (skill.template.manaUseType == 1)
-                    ? (@char.cMPFull * skill.manaUse / 100)
-                    : skill.manaUse;
+                long manaNeed = GetSkillManaNeed(@char, skill);
                 if (@char.cMP < manaNeed) continue;
 
-                int maxDx = skill.dx > 0 ? skill.dx : 50;
-                int maxDy = skill.dy > 0 ? skill.dy : 50;
-                if (Res.abs(@char.cx - boss.cx) > maxDx || Res.abs(@char.cy - boss.cy) > maxDy)
+                if (DispatchSingleKSSkill(@char, boss, skill))
                 {
-                    MoveTo(boss.cx, boss.cy);
+                    SetUsedSkill(skill);
+                    usedAny = true;
                 }
-
-                int id = skill.template.id;
-                if (lastSentSkillId != id)
-                {
-                    Service.gI().selectSkill(skill.template.id);
-                    lastSentSkillId = id;
-                }
-                @char.myskill = skill;
-
-                if (id == 6)
-                {
-                    Service.gI().skill_not_focus(0);
-                }
-                else if (id == 8)
-                {
-                    Service.gI().skill_not_focus(1);
-                }
-                else if (id == 12)
-                {
-                    Service.gI().skill_not_focus(8);
-                }
-                else if (id == 13)
-                {
-                    Service.gI().skill_not_focus(6);
-                }
-                else if (id == 14)
-                {
-                    Service.gI().skill_not_focus(7);
-                }
-                else if (id == 19)
-                {
-                    Service.gI().skill_not_focus(9);
-                }
-                else if (id == 21)
-                {
-                    Service.gI().skill_not_focus(10);
-                }
-                else if (id == 10 || id == 11)
-                {
-                    Service.gI().skill_not_focus(4);
-                    MyVector vCharCharge = new();
-                    vCharCharge.addElement(boss);
-                    Service.gI().sendPlayerAttack(new MyVector(), vCharCharge, 2);
-                }
-                else if (skill.template.type == 3 || skill.template.type == 2)
-                {
-                    GameScr.gI().doUseSkill(skill, true);
-                }
-                else
-                {
-                    MyVector vChar = new();
-                    vChar.addElement(boss);
-                    Service.gI().sendPlayerAttack(new MyVector(), vChar, 2);
-                }
-
-                SetUsedSkill(skill);
-                usedAny = true;
             }
 
             if (usedAny)
@@ -1144,15 +2277,41 @@ public class ModFunc : IActionListener
 
     public void KSBossBangSkill1()
     {
-        if (!isKSBossBangSkill1) return;
+        if (!isKSBossBangSkill1)
+        {
+            if (!isKSBoss && ksBossPhase != KSBossPhase.Idle)
+            {
+                ResetKSBossTracker();
+            }
+            return;
+        }
+        if (isSmartKSBoss)
+        {
+            EvaluateAndRunSmartKSBoss(false, GetSkillAtSlot(0));
+            return;
+        }
         ExecuteKSBoss(false, -1, GetSkillAtSlot(0));
     }
 
     public void KSBoss()
     {
-        if (!isKSBoss) return;
+        if (!isKSBoss)
+        {
+            if (!isKSBossBangSkill1 && ksBossPhase != KSBossPhase.Idle)
+            {
+                ResetKSBossTracker();
+            }
+            return;
+        }
+        if (isSmartKSBoss)
+        {
+            EvaluateAndRunSmartKSBoss(false, GetSkillAtSlot(0), GetSkillAtSlot(1), GetSkillAtSlot(2));
+            return;
+        }
         ExecuteKSBoss(false, -1, GetSkillAtSlot(0), GetSkillAtSlot(1), GetSkillAtSlot(2));
     }
+
+    #endregion
 
     public int GetMapID(string mapName)
     {
@@ -1672,18 +2831,60 @@ public class ModFunc : IActionListener
         //    GameScr.info1.addInfo("Dò boss: " + (Mod.doBoss ? "Bật" : "Tắt"), 0);
         //    text = "";
         //}
+        if (text == "telex" || text == "gotiengviet")
+        {
+            perform(61, null);
+            return true;
+        }
+        if (text == "fboss")
+        {
+            perform(52, null);
+            return true;
+        }
+        if (text == "fbossn" || text == "fboss2")
+        {
+            perform(355, null);
+            return true;
+        }
         if (text == "ksbs1")
         {
             isKSBoss = false;
             isKSBossBangSkill1 = !isKSBossBangSkill1;
-            GameScr.info1.addInfo("KS Boss Bằng Skill 1: " + (isKSBossBangSkill1 ? "Bật (" + GetKSBossThresholdText() + ")" : "Tắt"), 0);
+            if (!isKSBossBangSkill1) ResetKSBossTracker();
+            string modeStr = isSmartKSBoss ? "Smart TTK" : GetKSBossThresholdText();
+            GameScr.info1.addInfo("KS Boss Skill 1: " + (isKSBossBangSkill1 ? "Bật (" + modeStr + ")" : "Tắt"), 0);
             return true;
         }
         if (text == "ksb")
         {
             isKSBossBangSkill1 = false;
             isKSBoss = !isKSBoss;
-            GameScr.info1.addInfo("KS Boss bằng 3 chiêu đầu: " + (isKSBoss ? "Bật (" + GetKSBossThresholdText() + ")" : "Tắt"), 0);
+            if (!isKSBoss) ResetKSBossTracker();
+            string modeStr = isSmartKSBoss ? "Smart TTK" : GetKSBossThresholdText();
+            GameScr.info1.addInfo("KS Boss 3 chiêu: " + (isKSBoss ? "Bật (" + modeStr + ")" : "Tắt"), 0);
+            return true;
+        }
+        if (text == "kssmart")
+        {
+            isSmartKSBoss = !isSmartKSBoss;
+            if (!isSmartKSBoss) ResetKSBossTracker();
+            GameScr.info1.addInfo("Smart Last-Hit (TTK + Pre-cast): " + (isSmartKSBoss ? "Bật" : "Tắt (Spam thường)"), 0);
+            return true;
+        }
+        if (text == "kshud")
+        {
+            showKSBossHud = !showKSBossHud;
+            GameScr.info1.addInfo("HUD KS Boss: " + (showKSBossHud ? "Bật" : "Tắt"), 0);
+            return true;
+        }
+        if (text.StartsWith("ksbuf "))
+        {
+            SetKSBuffer(text.Substring(6));
+            return true;
+        }
+        if (text.StartsWith("ksdelay "))
+        {
+            SetKSExtraDelay(text.Substring(8));
             return true;
         }
         if (text.StartsWith("hpboss "))
@@ -2062,18 +3263,18 @@ public class ModFunc : IActionListener
 
         //Mod.xd();
         //Mod.cd();
-        UseSkillAuto();
         UpdatePinnedCharFocus();
+        UpdateBossHP();
+        KSBoss();
+        KSBossBangSkill1();
 
-        if (focusBoss && mSystem.currentTimeMillis() - lastFocusBoss >= 500L)
+        UseSkillAuto();
+
+        if ((focusBoss || focusBossReverse) && mSystem.currentTimeMillis() - lastFocusBoss >= 500L)
         {
             AutoFocusBoss();
             lastFocusBoss = mSystem.currentTimeMillis();
         }
-
-        UpdateBossHP();
-        KSBoss();
-        KSBossBangSkill1();
         //Mod.khoaViTri();
         //Mod.gmt();
         //Mod.AutoBT();
@@ -2386,7 +3587,59 @@ public class ModFunc : IActionListener
             if (charFocus.blindEff)
             {
                 mFont.tahoma_7b_red.drawString(g, "Bị choáng", GameCanvas.w / 2, num4, mFont.CENTER);
+                num4 += 10;
             }
+        }
+
+        if ((isKSBoss || isKSBossBangSkill1) && showKSBossHud && isSmartKSBoss && trackedBossCharId != 0)
+        {
+            string phaseLabel;
+            mFont phaseFont;
+            if (ksBossPhase == KSBossPhase.Execute)
+            {
+                phaseLabel = "[KS: KẾT LIỄU!]";
+                phaseFont = mFont.tahoma_7b_red;
+            }
+            else if (ksBossPhase == KSBossPhase.PreCast)
+            {
+                phaseLabel = "[KS: CHUẨN BỊ]";
+                phaseFont = mFont.tahoma_7_yellow;
+            }
+            else
+            {
+                phaseLabel = "[KS: THEO DÕI]";
+                phaseFont = mFont.tahoma_7_green;
+            }
+
+            int pingInt = (int)System.Math.Round(estimatedPingMs);
+            int jitInt = (int)System.Math.Round(estimatedPingJitterMs);
+            int tCastInt = (int)System.Math.Round(lastTCastRealMs);
+            int tBufInt = (int)System.Math.Round(lastTBufferMs);
+            string warnTag = (lastHasImminentRivalUlt ? " [!ULT ĐỊCH]" : (lastInDangerZone ? " [!NGUY HIỂM]" : ""));
+
+            string line1 = phaseLabel + " Ping:" + pingInt + "±" + jitInt + "ms | Tcast:" + tCastInt + "ms (buf:" + tBufInt + ")" + warnTag;
+            phaseFont.drawStringBorder(g, line1, GameCanvas.w / 2, num4, mFont.CENTER, mFont.tahoma_7_grey);
+            num4 += 10;
+
+            string ttkStr;
+            if (double.IsInfinity(lastTtkZeroMs) || double.IsNaN(lastTtkZeroMs) || lastTtkZeroMs > 999000.0)
+            {
+                ttkStr = "--";
+            }
+            else if (lastTtkZeroMs < 1000.0)
+            {
+                ttkStr = ((int)System.Math.Round(lastTtkZeroMs)) + "ms";
+            }
+            else
+            {
+                ttkStr = (lastTtkZeroMs / 1000.0).ToString("0.00") + "s";
+            }
+
+            string dpsStr = NinjaUtil.getMoneys((long)lastDpsEffective);
+            string dmgStr = NinjaUtil.getMoneys(lastEstimatedMyDmg);
+            double multShow = System.Math.Max(lastBurstRatio, lastSafetyMultiplier);
+            string line2 = "DPS:" + dpsStr + "/s (x" + multShow.ToString("0.0") + " | " + lastActiveAttackersCount + "ng) | TTK:" + ttkStr + " | Dame:" + dmgStr;
+            mFont.tahoma_7_white.drawStringBorder(g, line2, GameCanvas.w / 2, num4, mFont.CENTER, mFont.tahoma_7_grey);
         }
 
         if (lineToBoss)
@@ -2548,24 +3801,47 @@ public class ModFunc : IActionListener
                 myVector1.addElement(new Command("Thông báo BOSS", 46));
                 myVector1.addElement(new Command(lineToBoss ? "Kẻ đường tới BOSS [Bật]" : "Đường kẻ tới BOSS [Tắt]", 47));
                 myVector1.addElement(new Command(focusBoss ? "Focus BOSS [Bật]" : "Focus BOSS [Tắt]", 52));
+                myVector1.addElement(new Command(focusBossReverse ? "Focus BOSS\nNgược [Bật]" : "Focus BOSS\nNgược [Tắt]", 355));
                 myVector1.addElement(new Command(isKSBossBangSkill1 ? "KS Boss Skill 1 [Bật]" : "KS Boss Skill 1 [Tắt]", 350));
                 myVector1.addElement(new Command(isKSBoss ? "KS Boss 3 chiêu [Bật]" : "KS Boss 3 chiêu [Tắt]", 351));
+                myVector1.addElement(new Command(isSmartKSBoss ? "Smart Last-Hit [Bật]" : "Smart Last-Hit [Tắt]", 353));
+                myVector1.addElement(new Command("T_buffer KS\n(" + GetKSBufferText() + ")", 354));
                 myVector1.addElement(new Command("HP KS Boss\n(" + GetKSBossThresholdText() + ")", 352));
                 GameCanvas.menu.startAt(myVector1, 4);
                 break;
             case 350:
                 isKSBoss = false;
                 isKSBossBangSkill1 = !isKSBossBangSkill1;
-                GameScr.info1.addInfo("KS Boss Bằng Skill 1: " + (isKSBossBangSkill1 ? "Bật (" + GetKSBossThresholdText() + ")" : "Tắt"), 0);
+                if (!isKSBossBangSkill1) ResetKSBossTracker();
+                GameScr.info1.addInfo("KS Boss Skill 1: " + (isKSBossBangSkill1 ? "Bật (" + (isSmartKSBoss ? "Smart TTK" : GetKSBossThresholdText()) + ")" : "Tắt"), 0);
                 break;
             case 351:
                 isKSBossBangSkill1 = false;
                 isKSBoss = !isKSBoss;
-                GameScr.info1.addInfo("KS Boss bằng 3 chiêu đầu: " + (isKSBoss ? "Bật (" + GetKSBossThresholdText() + ")" : "Tắt"), 0);
+                if (!isKSBoss) ResetKSBossTracker();
+                GameScr.info1.addInfo("KS Boss 3 chiêu: " + (isKSBoss ? "Bật (" + (isSmartKSBoss ? "Smart TTK" : GetKSBossThresholdText()) + ")" : "Tắt"), 0);
                 break;
             case 352:
                 MyChatTextField(ChatTextField.gI(), "Nhập HP KS Boss", "VD: 50m, 10%, 0");
                 ChatTextField.gI().tfChat.setIputType(TField.INPUT_TYPE_ANY);
+                break;
+            case 353:
+                isSmartKSBoss = !isSmartKSBoss;
+                if (!isSmartKSBoss) ResetKSBossTracker();
+                GameScr.info1.addInfo("Smart Last-Hit (TTK + Pre-cast): " + (isSmartKSBoss ? "Bật" : "Tắt (Spam thường)"), 0);
+                break;
+            case 354:
+                MyChatTextField(ChatTextField.gI(), "Nhập T_buffer KS Boss", "auto hoặc 50-200");
+                ChatTextField.gI().tfChat.setIputType(TField.INPUT_TYPE_ANY);
+                break;
+            case 355:
+                focusBoss = false;
+                focusBossReverse = !focusBossReverse;
+                if (focusBossReverse)
+                {
+                    AutoFocusBoss();
+                }
+                GameScr.info1.addInfo("Focus BOSS Ngược (Dưới -> Trên) " + (focusBossReverse ? "[Bật]" : "[Tắt]"), 0);
                 break;
             // Goback
             case 38:
@@ -2665,12 +3941,13 @@ public class ModFunc : IActionListener
                 GameScr.info1.addInfo("Đã xoá danh sách quái tàn sát!", 0);
                 break;
             case 52:
+                focusBossReverse = false;
                 focusBoss = !focusBoss;
                 if (focusBoss)
                 {
                     AutoFocusBoss();
                 }
-                GameScr.info1.addInfo("Focus BOSS " + (focusBoss ? "[Bật]" : "[Tắt]"), 0);
+                GameScr.info1.addInfo("Focus BOSS (Trên -> Dưới) " + (focusBoss ? "[Bật]" : "[Tắt]"), 0);
                 break;
             case 53:
                 MyVector menuOthers = new();
@@ -2678,6 +3955,7 @@ public class ModFunc : IActionListener
                 menuOthers.addElement(new Command("Tự động\nChat " + (isAutoChat ? "[Bật]" : "[Tắt]"), 55));
                 menuOthers.addElement(new Command("Tự động\nChat Thế\nGiới " + (isAutoChatTG ? "[Bật]" : "[Tắt]"), 56));
                 menuOthers.addElement(new Command("Load ô\nskill", 57));
+                menuOthers.addElement(new Command("Gõ Tiếng\nViệt " + (ChatTextField.isVietnameseTelex ? "[Bật]" : "[Tắt]"), 61));
                 menuOthers.addElement(new Command(isPlayingMusic ? "Tắt nhạc" : "Bật nhạc", 60));
                 GameCanvas.menu.startAt(menuOthers, 4);
                 break;
@@ -2700,6 +3978,11 @@ public class ModFunc : IActionListener
                 Sound.PlayMusic(UnityEngine.Random.Range(0, 3));
                 Debug.Log("Music " + musics.Count);
                 GameScr.info1.addInfo("Đã bật trình phát nhạc", 0);
+                break;
+            case 61:
+                ChatTextField.isVietnameseTelex = !ChatTextField.isVietnameseTelex;
+                Rms.saveRMSInt("isVietnameseTelex", ChatTextField.isVietnameseTelex ? 1 : 0);
+                GameScr.info1.addInfo("Gõ Tiếng Việt (Telex): " + (ChatTextField.isVietnameseTelex ? "[Bật]" : "[Tắt]"), 0);
                 break;
             // Vuot dia hinh
             case 76:

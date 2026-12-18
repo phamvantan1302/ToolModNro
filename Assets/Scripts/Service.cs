@@ -1187,6 +1187,7 @@ public class Service
             message = new Message((sbyte)34);
             message.writer().writeShort(skillTemplateId);
             session.sendMessage(message);
+            ModFunc.GI().OnServerSkillSelected(skillTemplateId);
         }
         catch (Exception ex)
         {
@@ -1544,7 +1545,10 @@ public class Service
             {
                 return;
             }
-            ModFunc.GI().UseSkillAuto(true);
+            if (!ModFunc.GI().IsKSBossBlockingAutoSkill())
+            {
+                ModFunc.GI().UseSkillAuto(true);
+            }
             if (vMob.size() > 0 && vChar.size() > 0)
             {
                 switch (type)
@@ -1603,6 +1607,10 @@ public class Service
             if (message != null)
             {
                 session.sendMessage(message);
+                if (vChar != null && vChar.size() > 0)
+                {
+                    ModFunc.GI().OnPlayerAttackPacketSent();
+                }
             }
         }
         catch (Exception)
@@ -2033,6 +2041,7 @@ public class Service
                 message.writer().writeInt(@char.charID);
             }
             session.sendMessage(message);
+            ModFunc.GI().OnRequestPlayerInfoSent();
         }
         catch (Exception ex)
         {

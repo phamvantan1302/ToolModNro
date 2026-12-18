@@ -79,6 +79,10 @@ public class Main : MonoBehaviour
 
 	private Vector2 lastMousePos = default(Vector2);
 
+	private char lastClosedChatOpenKey = '\0';
+
+	private long lastClosedChatOpenTimeMs = 0L;
+
 	public static int a = 1;
 
 	public static bool isCompactDevice = true;
@@ -331,7 +335,87 @@ public class Main : MonoBehaviour
 			lastMousePos.y = mousePosition3.y / (float)mGraphics.zoomLevel + (float)mGraphics.addYWhenOpenKeyBoard;
 			GameMidlet.gameCanvas.pointerReleased((int)(mousePosition3.x / (float)mGraphics.zoomLevel), (int)(((float)Screen.height - mousePosition3.y) / (float)mGraphics.zoomLevel) + mGraphics.addYWhenOpenKeyBoard);
 		}
-		if (Input.anyKeyDown && Event.current.type == EventType.KeyDown)
+		ChatTextField activeChat = ChatTextField.GetActiveChat();
+		Input.imeCompositionMode = (activeChat != null) ? IMECompositionMode.On : IMECompositionMode.Auto;
+		if (activeChat != null && Event.current.type == EventType.KeyDown)
+		{
+			KeyCode kc = Event.current.keyCode;
+			char ch = Event.current.character;
+			bool ctrl = Event.current.control || Event.current.command;
+			if (kc == KeyCode.F4 || (ctrl && kc == KeyCode.Space))
+			{
+				ChatTextField.isVietnameseTelex = !ChatTextField.isVietnameseTelex;
+				Rms.saveRMSInt("isVietnameseTelex", ChatTextField.isVietnameseTelex ? 1 : 0);
+				GameScr.info1.addInfo("Gõ Tiếng Việt (Telex): " + (ChatTextField.isVietnameseTelex ? "[Bật]" : "[Tắt]"), 0);
+				Event.current.Use();
+			}
+			else if (kc == KeyCode.Return || kc == KeyCode.KeypadEnter)
+			{
+				GameMidlet.gameCanvas.keyPressedz(-5);
+				Event.current.Use();
+			}
+			else if (kc == KeyCode.Escape)
+			{
+				activeChat.cancelChat();
+				Event.current.Use();
+			}
+			else if (kc == KeyCode.F1)
+			{
+				GameMidlet.gameCanvas.keyPressedz(-21);
+				Event.current.Use();
+			}
+			else if (kc == KeyCode.F2)
+			{
+				GameMidlet.gameCanvas.keyPressedz(-22);
+				Event.current.Use();
+			}
+			else if (kc == KeyCode.Backspace)
+			{
+				if (ctrl)
+				{
+					activeChat.tfChat.clearAllText();
+					activeChat.updateRightCaption();
+				}
+				else
+				{
+					activeChat.handleBackspace();
+				}
+				Event.current.Use();
+			}
+			else if (kc == KeyCode.LeftArrow)
+			{
+				activeChat.tfChat.moveCaretLeft();
+				Event.current.Use();
+			}
+			else if (kc == KeyCode.RightArrow)
+			{
+				activeChat.tfChat.moveCaretRight();
+				Event.current.Use();
+			}
+			else if (ctrl && kc == KeyCode.V)
+			{
+				activeChat.pasteFromClipboard();
+				Event.current.Use();
+			}
+			else if (!ctrl && !Event.current.alt && ch >= 32 && ch != 127)
+			{
+				long nowMs = mSystem.currentTimeMillis();
+				if (lastClosedChatOpenKey != '\0' && char.ToLower(ch) == lastClosedChatOpenKey && (nowMs - lastClosedChatOpenTimeMs) < 60L)
+				{
+					lastClosedChatOpenKey = '\0';
+				}
+				else
+				{
+					activeChat.inputChar(ch);
+				}
+				Event.current.Use();
+			}
+			else if (kc != KeyCode.None)
+			{
+				Event.current.Use();
+			}
+		}
+		else if (activeChat == null && Input.anyKeyDown && Event.current.type == EventType.KeyDown)
 		{
 			int num = MyKeyMap.map(Event.current.keyCode);
 			if (Input.GetKey(KeyCode.LeftShift) || Input.GetKey(KeyCode.RightShift))
@@ -348,6 +432,11 @@ public class Main : MonoBehaviour
 			}
 			if (num != 0)
 			{
+				if (num >= 32 && num <= 126)
+				{
+					lastClosedChatOpenKey = char.ToLower((char)num);
+					lastClosedChatOpenTimeMs = mSystem.currentTimeMillis();
+				}
 				GameMidlet.gameCanvas.keyPressedz(num);
 			}
 		}

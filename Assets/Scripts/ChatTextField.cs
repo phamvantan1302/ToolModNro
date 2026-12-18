@@ -40,6 +40,96 @@ public class ChatTextField : IActionListener
 
     public string strChat = "Chat ";
 
+    public static bool isVietnameseTelex = true;
+
+    private long lastExternalImeUnicodeMs = 0L;
+
+    private long lastBackspaceMs = 0L;
+
+    public static ChatTextField GetActiveChat()
+    {
+        if (GameCanvas.panel != null && GameCanvas.panel.isShow)
+        {
+            if (GameCanvas.panel2 != null && GameCanvas.panel2.isShow && GameCanvas.panel2.chatTField != null && GameCanvas.panel2.chatTField.isShow)
+            {
+                return GameCanvas.panel2.chatTField;
+            }
+            if (GameCanvas.panel.chatTField != null && GameCanvas.panel.chatTField.isShow)
+            {
+                return GameCanvas.panel.chatTField;
+            }
+        }
+        if (instance != null && instance.isShow)
+        {
+            return instance;
+        }
+        return null;
+    }
+
+    public bool ShouldUseTelex()
+    {
+        if (!isVietnameseTelex || tfChat == null || tfChat.getIputType() != TField.INPUT_TYPE_ANY)
+        {
+            return false;
+        }
+        if (strChat == "Nhập tốc độ game" || strChat == "Tăng đến mức" || strChat == "Nhập ID nhân vật/boss cần ghim" || strChat == "Nhập HP KS Boss" || strChat == "Nhập T_buffer KS Boss")
+        {
+            return false;
+        }
+        return true;
+    }
+
+    public void updateRightCaption()
+    {
+        if (right != null)
+        {
+            right.caption = tfChat.getText().Equals(string.Empty) ? mResources.CLOSE : mResources.DELETE;
+        }
+    }
+
+    public void inputChar(char ch)
+    {
+        if (!isShow || tfChat == null) return;
+        long now = mSystem.currentTimeMillis();
+        if (ch > 127)
+        {
+            lastExternalImeUnicodeMs = now;
+        }
+        bool isExternalImeUndoBurst = (now - lastExternalImeUnicodeMs < 5000L) && (now - lastBackspaceMs < 40L);
+        bool useTelex = ShouldUseTelex() && !isExternalImeUndoBurst && ch <= 127;
+        tfChat.inputUnicodeChar(ch, useTelex);
+        updateRightCaption();
+    }
+
+    public void handleBackspace()
+    {
+        if (!isShow || tfChat == null) return;
+        lastBackspaceMs = mSystem.currentTimeMillis();
+        tfChat.backspaceImmediate();
+        updateRightCaption();
+    }
+
+    public void pasteFromClipboard()
+    {
+        if (!isShow || tfChat == null) return;
+        tfChat.pasteText(UnityEngine.GUIUtility.systemCopyBuffer);
+        updateRightCaption();
+    }
+
+    public void cancelChat()
+    {
+        if (!isShow) return;
+        tfChat.setText(string.Empty);
+        isShow = false;
+        if (strChat == "Nhập tốc độ game" || strChat == "Tăng đến mức" || strChat == "Nhập ID nhân vật/boss cần ghim" || strChat == "Nhập HP KS Boss" || strChat == "Nhập T_buffer KS Boss")
+        {
+            strChat = "Chat";
+            tfChat.name = "chat";
+            tfChat.setIputType(TField.INPUT_TYPE_ANY);
+        }
+        parentScreen?.onCancelChat();
+    }
+
     public ChatTextField()
     {
         tfChat = new TField();
@@ -286,7 +376,12 @@ public class ChatTextField : IActionListener
             PopUp.paintPopUp(g, num2, num, num3, h, -1, isButton: true);
             if (Main.isPC)
             {
-                mFont.tahoma_7b_green2.drawString(g, strChat + to, tfChat.x, tfChat.y - ((!GameCanvas.isTouch) ? 12 : 17), 0);
+                string header = strChat + to;
+                if (tfChat.getIputType() == TField.INPUT_TYPE_ANY)
+                {
+                    header += isVietnameseTelex ? " [VN - F4]" : " [EN - F4]";
+                }
+                mFont.tahoma_7b_green2.drawString(g, header, tfChat.x, tfChat.y - ((!GameCanvas.isTouch) ? 12 : 17), 0);
                 GameCanvas.paintz.paintCmdBar(g, left, center, right);
             }
             tfChat.paint(g);
@@ -315,7 +410,7 @@ public class ChatTextField : IActionListener
                 if (tfChat.getText().Equals(string.Empty))
                 {
                     isShow = false;
-                    if (strChat == "Nhập tốc độ game" || strChat == "Tăng đến mức" || strChat == "Nhập ID nhân vật/boss cần ghim" || strChat == "Nhập HP KS Boss")
+                    if (strChat == "Nhập tốc độ game" || strChat == "Tăng đến mức" || strChat == "Nhập ID nhân vật/boss cần ghim" || strChat == "Nhập HP KS Boss" || strChat == "Nhập T_buffer KS Boss")
                     {
                         strChat = "Chat";
                         tfChat.name = "chat";

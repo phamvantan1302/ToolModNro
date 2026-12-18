@@ -15,6 +15,10 @@ public class Session_ME : ISession
 	{
 		public List<Message> sendingMessage;
 
+		private readonly object sendLock = new object();
+
+		private readonly AutoResetEvent sendSignal = new AutoResetEvent(false);
+
 		public Sender()
 		{
 			sendingMessage = new List<Message>();
@@ -22,7 +26,19 @@ public class Session_ME : ISession
 
 		public void AddMessage(Message message)
 		{
-			sendingMessage.Add(message);
+			lock (sendLock)
+			{
+				sendingMessage.Add(message);
+			}
+			sendSignal.Set();
+		}
+
+		public void ClearMessages()
+		{
+			lock (sendLock)
+			{
+				sendingMessage.Clear();
+			}
 		}
 
 		public void run()
@@ -33,16 +49,27 @@ public class Session_ME : ISession
 				{
 					if (getKeyComplete)
 					{
-						while (sendingMessage.Count > 0)
+						while (true)
 						{
-							Message m = sendingMessage[0];
+							Message m = null;
+							lock (sendLock)
+							{
+								if (sendingMessage.Count > 0)
+								{
+									m = sendingMessage[0];
+									sendingMessage.RemoveAt(0);
+								}
+							}
+							if (m == null)
+							{
+								break;
+							}
 							doSendMessage(m);
-							sendingMessage.RemoveAt(0);
 						}
 					}
 					try
 					{
-						Thread.Sleep(5);
+						sendSignal.WaitOne(5);
 					}
 					catch (Exception ex)
 					{
@@ -84,14 +111,6 @@ public class Session_ME : ISession
 					catch (Exception)
 					{
 						Cout.println("LOI NHAN  MESS THU 1");
-					}
-					try
-					{
-						Thread.Sleep(5);
-					}
-					catch (Exception)
-					{
-						Cout.println("LOI NHAN  MESS THU 2");
 					}
 				}
 			}
@@ -276,13 +295,15 @@ public class Session_ME : ISession
 
 	public static MyVector recieveMsg = new MyVector();
 
+	private static readonly object recieveLock = new object();
+
 	public Session_ME()
 	{
 	}
 
 	public void clearSendingMessage()
 	{
-		sender.sendingMessage.Clear();
+		sender.ClearMessages();
 	}
 
 	public static Session_ME gI()
@@ -355,6 +376,13 @@ public class Session_ME : ISession
 	{
 		sc = new TcpClient();
 		sc.Connect(host, port);
+		try
+		{
+			sc.NoDelay = true;
+		}
+		catch (Exception)
+		{
+		}
 		dataStream = sc.GetStream();
 		dis = new BinaryReader(dataStream, new UTF8Encoding());
 		dos = new BinaryWriter(dataStream, new UTF8Encoding());
@@ -495,26 +523,36 @@ public class Session_ME : ISession
 		}
 		else
 		{
-			recieveMsg.addElement(msg);
+			lock (recieveLock)
+			{
+				recieveMsg.addElement(msg);
+			}
 		}
 	}
 
 	public static void update()
 	{
-		while (recieveMsg.size() > 0)
+		while (true)
 		{
-			Message message = (Message)recieveMsg.elementAt(0);
 			if (Controller.isStopReadMessage)
 			{
 				break;
 			}
+			Message message = null;
+			lock (recieveLock)
+			{
+				if (recieveMsg.size() == 0)
+				{
+					break;
+				}
+				message = (Message)recieveMsg.elementAt(0);
+				recieveMsg.removeElementAt(0);
+			}
 			if (message == null)
 			{
-				recieveMsg.removeElementAt(0);
 				break;
 			}
 			messageHandler.onMessage(message);
-			recieveMsg.removeElementAt(0);
 		}
 	}
 

@@ -3842,6 +3842,10 @@ public class GameScr : mScreen, IChatable
         {
             timeSkill--;
         }
+        if (ModFunc.GI().IsKSBossHoldingForLastHit())
+        {
+            return;
+        }
         if (!canAutoPlay || isChangeZone || Char.myCharz().statusMe == 14 || Char.myCharz().statusMe == 5 || Char.myCharz().isCharge || Char.myCharz().isFlyAndCharge || Char.myCharz().isUseChargeSkill())
         {
             return;
@@ -6595,6 +6599,14 @@ public class GameScr : mScreen, IChatable
         else if (ChatTextField.gI().strChat == "Nhập HP KS Boss" && text != string.Empty)
         {
             ModFunc.GI().SetHPKSBoss(text);
+            ChatTextField.gI().strChat = "Chat";
+            ChatTextField.gI().tfChat.name = "chat";
+            ChatTextField.gI().tfChat.setIputType(TField.INPUT_TYPE_ANY);
+            ChatTextField.gI().isShow = false;
+        }
+        else if (ChatTextField.gI().strChat == "Nhập T_buffer KS Boss" && text != string.Empty)
+        {
+            ModFunc.GI().SetKSBuffer(text);
             ChatTextField.gI().strChat = "Chat";
             ChatTextField.gI().tfChat.name = "chat";
             ChatTextField.gI().tfChat.setIputType(TField.INPUT_TYPE_ANY);
