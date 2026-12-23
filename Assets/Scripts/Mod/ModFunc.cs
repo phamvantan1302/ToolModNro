@@ -68,6 +68,8 @@ public class ModFunc : IActionListener
 
     public string pinnedCharName = string.Empty;
 
+    private long lastMovePinnedChar = 0;
+
     public bool isKSBoss = false;
 
     public bool isKSBossBangSkill1 = false;
@@ -846,6 +848,18 @@ public class ModFunc : IActionListener
         return null;
     }
 
+    private void MoveToPinnedTarget(Char target)
+    {
+        if (target == null || Char.isLoadingMap || IsKSBossHoldingForLastHit()) return;
+        Char me = Char.myCharz();
+        if (me.cHP <= 0 || me.statusMe == 14 || target.cHP <= 0 || target.statusMe == 14) return;
+        if (Math.abs(me.cx - target.cx) > 20 || Math.abs(me.cy - target.cy) > 20)
+        {
+            MoveTo(target.cx, target.cy);
+            lastMovePinnedChar = mSystem.currentTimeMillis();
+        }
+    }
+
     public void TogglePinChar()
     {
         if (Char.myCharz().charFocus != null)
@@ -863,7 +877,8 @@ public class ModFunc : IActionListener
                 hasPinnedChar = true;
                 pinnedCharId = target.charID;
                 pinnedCharName = target.cName;
-                GameScr.info1.addInfo("Đã ghim: " + pinnedCharName + " (ID: " + pinnedCharId + ")", 0);
+                MoveToPinnedTarget(target);
+                GameScr.info1.addInfo("Đã ghim & dịch tới: " + pinnedCharName + " (ID: " + pinnedCharId + ")", 0);
             }
         }
         else if (hasPinnedChar)
@@ -892,8 +907,9 @@ public class ModFunc : IActionListener
             if (found != null)
             {
                 Char.myCharz().FocusManualTo(found);
+                MoveToPinnedTarget(found);
             }
-            GameScr.info1.addInfo("Đã ghim: " + pinnedCharName + " (ID: " + pinnedCharId + ")", 0);
+            GameScr.info1.addInfo("Đã ghim" + (found != null ? " & dịch tới: " : ": ") + pinnedCharName + " (ID: " + pinnedCharId + ")", 0);
         }
         else
         {
@@ -908,9 +924,16 @@ public class ModFunc : IActionListener
         if (pinned != null && pinned.cHP > 0 && pinned.statusMe != 14)
         {
             pinnedCharName = pinned.cName;
-            if (Char.myCharz().charFocus != pinned && Char.myCharz().npcFocus == null)
+            if (Char.myCharz().npcFocus == null)
             {
-                Char.myCharz().FocusManualTo(pinned);
+                if (Char.myCharz().charFocus != pinned)
+                {
+                    Char.myCharz().FocusManualTo(pinned);
+                }
+                if (mSystem.currentTimeMillis() - lastMovePinnedChar >= 500L)
+                {
+                    MoveToPinnedTarget(pinned);
+                }
             }
         }
     }
